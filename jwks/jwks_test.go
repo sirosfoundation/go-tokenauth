@@ -1529,6 +1529,7 @@ func TestParseKeySet_MalformedKeyIsSkipped(t *testing.T) {
 		"a duplicate crv":                  {`{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`, "not a JWK"},
 		"a curve that is not a string":     {`{"kty":"EC","kid":"bad","crv":7}`, "not a JWK"},
 		"not an object":                    {`"nope"`, "not a JWK"},
+		"two kids":                         {`{"kty":"EC","kid":"bad","kid":"worse","crv":7}`, "not a JWK"},
 	} {
 		ks, skipped, err := parseKeySet(rolloverJWKS(t, tc.entry))
 		if err != nil {
@@ -1541,6 +1542,15 @@ func TestParseKeySet_MalformedKeyIsSkipped(t *testing.T) {
 		last := skipped[len(skipped)-1]
 		if len(skipped) != 5 || !strings.HasPrefix(last.reason, tc.reason) {
 			t.Errorf("%s: skipped %q, want the last one %s", name, skippedKinds(skipped), tc.reason)
+		}
+		// The entry is named by its kid, unless it has none or states a
+		// member twice (the decoder refuses such an entry as a whole).
+		wantKid := "bad"
+		if name == "not an object" || name == "two kids" || name == "a duplicate crv" {
+			wantKid = ""
+		}
+		if last.kid != wantKid {
+			t.Errorf("%s: kid = %q, want %q", name, last.kid, wantKid)
 		}
 		if len(last.reason) > len("malformed: ")+maxSkipReason {
 			t.Errorf("%s: reason of %d bytes", name, len(last.reason))
@@ -1662,7 +1672,9 @@ func TestFetcher_UnusableResponseKeepsTheCachedKeys(t *testing.T) {
 // Through the fetcher: tokens signed with the current key keep validating
 // while the set also carries keys of a new algorithm.
 func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
-	body := rolloverJWKS(t)
+	// "test-kid" names the usable key and, as its successor of a new
+	// algorithm would, a key that is left out.
+	body := rolloverJWKS(t, `{"kty":"AKP","kid":"test-kid","alg":"ML-DSA-44","pub":"AAAA"}`, `{"kty":"EC","kid":"odd","crv":7}`)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
@@ -1671,9 +1683,10 @@ func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
 
 	f := NewFetcher(ts.URL, 0, nil, "")
 	f.minFetchInterval = 0
+	// The first lookup, on a cold cache, already finds the usable key.
 	key, err := f.GetKey(context.Background(), "test-kid")
-	if err != nil || key == nil {
-		t.Fatalf("GetKey(test-kid) = %v, %v", key, err)
+	if err != nil || len(key) != 1 {
+		t.Fatalf("GetKey(test-kid) on a cold cache = %v, %v", key, err)
 	}
 	// A skipped key is not returned, and the error says why.
 	_, err = f.GetKey(context.Background(), "pq")
@@ -1685,6 +1698,11 @@ func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
 	_, err = f.GetKey(context.Background(), "bp")
 	if err == nil || !strings.Contains(err.Error(), "not usable: unsupported key type") {
 		t.Errorf("GetKey(bp) while throttled: %v", err)
+	}
+	// An entry whose members do not decode is named by its kid too.
+	_, err = f.GetKey(context.Background(), "odd")
+	if err == nil || !strings.Contains(err.Error(), "not usable: not a JWK") {
+		t.Errorf("GetKey(odd): %v", err)
 	}
 	// A kid the key set does not carry at all is still "not there".
 	_, err = f.GetKey(context.Background(), "absent")

@@ -578,6 +578,14 @@ func (f *Fetcher) GetKey(ctx context.Context, kid string) ([]jose.JSONWebKey, er
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	ks = f.keySets[tenant]
+	if fetchErr == nil && ks != nil {
+		// A usable key comes first: a kid may name both a usable key and
+		// one that was left out.
+		if keys := ks.Key(kid); len(keys) > 0 {
+			return keys, nil
+		}
+	}
 	// A key the tenant's key set carries but this library cannot use is
 	// reported as such, also when the refresh was refused as too soon: the
 	// key set is known, and the reason is what an operator needs.
@@ -587,15 +595,10 @@ func (f *Fetcher) GetKey(ctx context.Context, kid string) ([]jose.JSONWebKey, er
 	if fetchErr != nil {
 		return nil, fmt.Errorf("jwks: failed to refresh keys: %w", fetchErr)
 	}
-	ks = f.keySets[tenant]
 	if ks == nil {
 		return nil, fmt.Errorf("jwks: no keys available")
 	}
-	keys := ks.Key(kid)
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("jwks: key %q not found", kid)
-	}
-	return keys, nil
+	return nil, fmt.Errorf("jwks: key %q not found", kid)
 }
 
 // fetch retrieves the JWKS from the remote endpoint for ctx's effective
@@ -857,7 +860,16 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 			KeyOps *[]string `json:"key_ops"`
 		}
 		if josejson.Unmarshal(entry, &head) != nil {
-			skipped = append(skipped, skippedKey{reason: "not a JWK"})
+			// Keep the kid where it can be read on its own, so that the
+			// entry can be named: the same decoder refuses an entry that
+			// states it twice.
+			var id struct {
+				Kid string `json:"kid"`
+			}
+			if josejson.Unmarshal(entry, &id) != nil {
+				id.Kid = ""
+			}
+			skipped = append(skipped, skippedKey{kid: id.Kid, reason: "not a JWK"})
 			continue
 		}
 		skip := func(reason string) {
