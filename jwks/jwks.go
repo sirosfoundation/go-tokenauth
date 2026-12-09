@@ -7,10 +7,13 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -112,6 +115,10 @@ const defaultMinFetchInterval = time.Second
 // The untenanted case (no per-call tenant and no configuredTenantID) uses
 // the empty string as its own, separate slot.
 type Fetcher struct {
+	// lastSkipped describes the keys the latest fetch skipped (see
+	// parseKeySet), so that an unchanged set is logged once. Guarded by mu.
+	lastSkipped string
+
 	url     string
 	refresh time.Duration
 	client  *http.Client
@@ -714,14 +721,74 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 		return false, fmt.Errorf("jwks: failed to read response: %w", err)
 	}
 
-	var ks jose.JSONWebKeySet
-	if err := json.Unmarshal(body, &ks); err != nil {
+	ks, skipped, err := parseKeySet(body)
+	if err != nil {
 		return false, fmt.Errorf("jwks: failed to parse JWKS: %w", err)
 	}
 
 	f.mu.Lock()
-	result := f.commitFetchResultLocked(tenant, attempt, &ks)
+	result := f.commitFetchResultLocked(tenant, attempt, ks)
+	// Log a set of skipped keys once, not on every refresh.
+	report := strings.Join(skipped, "; ")
+	changed := report != f.lastSkipped
+	f.lastSkipped = report
 	f.mu.Unlock()
+	if changed && report != "" {
+		slog.Warn("jwks: skipped keys of an unsupported type", "url", f.url, "keys", report)
+	}
 
 	return result != commitDiscardedEvicted, nil
+}
+
+// parseKeySet decodes a JWK Set key by key. A key of a type or curve this
+// library does not support (for example kty AKP, OKP with crv Ed448, or EC
+// with a Brainpool curve) is left out and described in skipped; the other
+// keys remain usable. RFC 7517 section 5 asks for this, and it lets an
+// authorization server publish a key of a new algorithm next to its current
+// ones. A key of a supported type that does not decode fails the whole set.
+func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []string, err error) {
+	var raw struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, nil, err
+	}
+	ks = &jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, 0, len(raw.Keys))}
+	for i, entry := range raw.Keys {
+		var key jose.JSONWebKey
+		keyErr := json.Unmarshal(entry, &key)
+		if keyErr == nil {
+			ks.Keys = append(ks.Keys, key)
+			continue
+		}
+		var head struct {
+			Kty string `json:"kty"`
+			Crv string `json:"crv"`
+			Kid string `json:"kid"`
+		}
+		if json.Unmarshal(entry, &head) != nil || !unsupportedKey(head.Kty, head.Crv, keyErr) {
+			return nil, nil, fmt.Errorf("key %d: %w", i, keyErr)
+		}
+		skipped = append(skipped, fmt.Sprintf("kid=%q kty=%q crv=%q", head.Kid, head.Kty, head.Crv))
+	}
+	return ks, skipped, nil
+}
+
+// unsupportedKey reports whether err, from decoding a JWK with the given kty
+// and crv, means "a kind of key go-jose does not support" and not "a
+// malformed key". go-jose returns ErrUnsupportedKeyType for an unknown kty
+// and for an OKP curve other than Ed25519, and an untyped error for an EC
+// curve other than P-256, P-384 and P-521.
+func unsupportedKey(kty, crv string, err error) bool {
+	if errors.Is(err, jose.ErrUnsupportedKeyType) {
+		return true
+	}
+	if kty != "EC" {
+		return false
+	}
+	switch crv {
+	case "P-256", "P-384", "P-521":
+		return false
+	}
+	return true
 }
