@@ -115,10 +115,6 @@ const defaultMinFetchInterval = time.Second
 // The untenanted case (no per-call tenant and no configuredTenantID) uses
 // the empty string as its own, separate slot.
 type Fetcher struct {
-	// lastSkipped describes the keys the latest fetch skipped (see
-	// parseKeySet), so that an unchanged set is logged once. Guarded by mu.
-	lastSkipped string
-
 	url     string
 	refresh time.Duration
 	client  *http.Client
@@ -302,6 +298,10 @@ type tenantLRUEntry struct {
 	lastAttempt time.Time
 	incarnation uint64
 	committed   uint64
+	// skipped describes the keys the last committed fetch for this tenant
+	// left out (see parseKeySet), so that an unchanged set is logged once.
+	// It lives and is evicted with the tenant's cache slot.
+	skipped string
 }
 
 // fetchAttempt identifies one admitted fetch attempt for commitFetchResultLocked.
@@ -728,13 +728,13 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 
 	f.mu.Lock()
 	result := f.commitFetchResultLocked(tenant, attempt, ks)
-	// Log a set of skipped keys once, not on every refresh.
+	// Log a tenant's set of skipped keys when it changes, not on every
+	// refresh: each tenant may be served another key set.
 	report := strings.Join(skipped, "; ")
-	changed := report != f.lastSkipped
-	f.lastSkipped = report
+	changed := result == commitOK && f.noteSkippedLocked(tenant, report)
 	f.mu.Unlock()
 	if changed && report != "" {
-		slog.Warn("jwks: skipped keys of an unsupported type", "url", f.url, "keys", report)
+		logSkippedKeys(f.url, tenant, report)
 	}
 
 	return result != commitDiscardedEvicted, nil
@@ -794,4 +794,27 @@ func unsupportedKey(kty, crv string, err error) bool {
 		return false
 	}
 	return errors.Is(err, jose.ErrUnsupportedKeyType)
+}
+
+// logSkippedKeys reports the keys a fetch left out. A variable so that tests
+// can observe it.
+var logSkippedKeys = func(url, tenant, report string) {
+	slog.Warn("jwks: skipped keys of an unsupported type", "url", url, "tenant", tenant, "keys", report)
+}
+
+// noteSkippedLocked records report as the tenant's current set of skipped
+// keys and reports whether it differs from the previous one. Caller must
+// hold f.mu (write lock), and the tenant's slot must exist.
+func (f *Fetcher) noteSkippedLocked(tenant, report string) bool {
+	el, ok := f.lruElems[tenant]
+	if !ok {
+		return false
+	}
+	entry, _ := el.Value.(tenantLRUEntry)
+	if entry.skipped == report {
+		return false
+	}
+	entry.skipped = report
+	el.Value = entry
+	return true
 }

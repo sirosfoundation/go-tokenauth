@@ -1548,10 +1548,58 @@ func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
 	if _, err := f.GetKey(context.Background(), "pq"); err == nil {
 		t.Error("GetKey(pq) returned an unsupported key")
 	}
-	f.mu.RLock()
-	last := f.lastSkipped
-	f.mu.RUnlock()
-	if !strings.Contains(last, `kid="pq"`) || !strings.Contains(last, `kid="bp"`) {
-		t.Errorf("lastSkipped = %q", last)
+}
+
+// Each tenant's skipped keys are logged when they change, not on every
+// refresh, also when tenants with different key sets refresh in turn.
+func TestFetcher_LogsSkippedKeysOncePerTenant(t *testing.T) {
+	plain, err := json.Marshal(testKeySet(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	bodies := map[string][]byte{"a": rolloverJWKS(t), "b": plain}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body := bodies[r.Header.Get("X-Tenant-ID")]
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	var logged []string
+	orig := logSkippedKeys
+	logSkippedKeys = func(_, tenant, report string) { logged = append(logged, tenant+": "+report) }
+	t.Cleanup(func() { logSkippedKeys = orig })
+
+	f := NewFetcher(ts.URL, 0, nil, "")
+	f.minFetchInterval = 0
+	refresh := func(tenant string) {
+		t.Helper()
+		if err := f.fetch(ContextWithTenantID(context.Background(), tenant)); err != nil {
+			t.Fatalf("fetch for %s: %v", tenant, err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		refresh("a")
+		refresh("b")
+	}
+	if len(logged) != 1 || !strings.HasPrefix(logged[0], "a: ") || !strings.Contains(logged[0], `kid="pq"`) {
+		t.Fatalf("logged %q, want tenant a's keys once", logged)
+	}
+	// The set changes for a (the unsupported keys go away, then return):
+	// the return is logged again.
+	mu.Lock()
+	bodies["a"] = plain
+	mu.Unlock()
+	refresh("a")
+	mu.Lock()
+	bodies["a"] = rolloverJWKS(t)
+	mu.Unlock()
+	refresh("a")
+	refresh("a")
+	if len(logged) != 2 {
+		t.Errorf("logged %d times, want 2: %q", len(logged), logged)
 	}
 }
