@@ -1983,7 +1983,7 @@ func TestFetcher_StaleKeySetServesWhileRefreshFails(t *testing.T) {
 // that has a cached key: the fetch is bounded, the lookup falls back to the
 // cached set, and lookups arriving meanwhile are not held longer either.
 func TestFetcher_StalledRefreshFallsBackToTheCachedKeys(t *testing.T) {
-	const interval, fetchTimeout = 30 * time.Millisecond, 150 * time.Millisecond
+	const interval, fetchTimeout = 100 * time.Millisecond, 300 * time.Millisecond
 	good := mustJSON(t, testKeySet(t))
 	var stall atomic.Bool
 	done := make(chan struct{})
@@ -2038,6 +2038,18 @@ func TestFetcher_StalledRefreshFallsBackToTheCachedKeys(t *testing.T) {
 	}
 	if took := time.Since(start); took < fetchTimeout/2 {
 		t.Errorf("the lookups returned after %v: the stalled refresh was not attempted", took)
+	}
+
+	// The failed fetch took longer than the retry interval (the refresh
+	// interval here is shorter than the fetch timeout). The back-off counts
+	// from its end, so the next lookup answers from the cached set at once
+	// and does not start another stalled fetch.
+	start = time.Now()
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Errorf("the lookup right after the failed refresh: %v", err)
+	}
+	if took := time.Since(start); took > fetchTimeout/2 {
+		t.Errorf("the lookup right after the failed refresh took %v: it started another fetch", took)
 	}
 
 	// A kid miss against the stalled server ends with an error, in time.

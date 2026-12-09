@@ -321,6 +321,10 @@ type tenantLRUEntry struct {
 	// older than the refresh interval is refreshed before it is used (see
 	// GetKey): the background refresh covers the configured tenant only.
 	committedAt time.Time
+	// failedAt is when a fetch for this tenant last ended in failure. A
+	// stale set is not refreshed again until the retry interval has passed
+	// since then (see refreshDueLocked).
+	failedAt time.Time
 	// skipped describes the keys the last committed fetch for this tenant
 	// left out (see parseKeySet), so that an unchanged set is logged once.
 	// It lives and is evicted with the tenant's cache slot.
@@ -745,6 +749,21 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 
 	ctx, cancel := context.WithTimeout(ctx, f.fetchTimeout)
 	defer cancel()
+	// A fetch that was admitted and then failed is noted when it ends,
+	// however long it took: the back-off counts from here.
+	defer func() {
+		if err != nil {
+			f.mu.Lock()
+			if el, ok := f.lruElems[tenant]; ok {
+				entry, _ := el.Value.(tenantLRUEntry)
+				if entry.incarnation == attempt.incarnation {
+					entry.failedAt = time.Now()
+					el.Value = entry
+				}
+			}
+			f.mu.Unlock()
+		}
+	}()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
 	if err != nil {
@@ -826,10 +845,10 @@ func (f *Fetcher) noteSkippedLocked(tenant, report string, skipped []skippedKey)
 
 // refreshDueLocked reports whether the tenant's cached key set must be
 // refreshed before it is used: it is older than the refresh interval, and
-// the last attempt to fetch it is not too recent. The second condition is a
-// back-off for when refreshing fails: the last attempt is then newer than
-// the set, and the stale set is used until the retry interval (the refresh
-// interval, at most maxStaleRetryInterval) has passed. A fetch in flight is
+// no fetch for it has failed too recently. The second condition is a
+// back-off: after a failed fetch the stale set is used until the retry
+// interval (the refresh interval, at most maxStaleRetryInterval) has passed
+// since the failure, counted from when the fetch ended. A fetch in flight is
 // not a failed one. Caller must hold f.mu.
 func (f *Fetcher) refreshDueLocked(tenant string) bool {
 	el, ok := f.lruElems[tenant]
@@ -850,7 +869,8 @@ func (f *Fetcher) refreshDueLocked(tenant string) bool {
 	if retry > maxStaleRetryInterval {
 		retry = maxStaleRetryInterval
 	}
-	return time.Since(entry.lastAttempt) > retry
+	failedSinceCommit := entry.failedAt.After(entry.committedAt)
+	return !failedSinceCommit || time.Since(entry.failedAt) > retry
 }
 
 // skippedReasonLocked returns why the tenant's latest key set left out the
