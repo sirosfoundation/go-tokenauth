@@ -1658,19 +1658,21 @@ func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
 // A response that is not a JWK Set, or has no usable key, is an error.
 func TestParseKeySet_UnusableDocument(t *testing.T) {
 	for name, body := range map[string]string{
-		"no keys member":       `{}`,
-		"an error document":    `{"error":"temporarily_unavailable"}`,
-		"keys is null":         `{"keys":null}`,
-		"keys is not an array": `{"keys":"nope"}`,
-		"KEYS in another case": `{"KEYS":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `]}`,
-		"keys twice":           `{"keys":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `],"keys":[]}`,
-		"encryption alg only":  `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}]}`,
-		"null key_ops only":    `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "n"})), "}") + `,"key_ops":null}]}`,
-		"empty keys":           `{"keys":[]}`,
-		"unsupported only":     `{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`,
-		"malformed only":       `{"keys":[{"kty":"EC","kid":"bad","crv":"P-256"}]}`,
-		"not JSON":             `<html>`,
-		"an array":             `[]`,
+		"no keys member":        `{}`,
+		"an error document":     `{"error":"temporarily_unavailable"}`,
+		"keys is null":          `{"keys":null}`,
+		"keys is not an array":  `{"keys":"nope"}`,
+		"KEYS in another case":  `{"KEYS":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `]}`,
+		"keys twice":            `{"keys":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `],"keys":[]}`,
+		"encryption alg only":   `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}]}`,
+		"null key_ops only":     `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "n"})), "}") + `,"key_ops":null}]}`,
+		"empty keys":            `{"keys":[]}`,
+		"unsupported only":      `{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`,
+		"malformed only":        `{"keys":[{"kty":"EC","kid":"bad","crv":"P-256"}]}`,
+		"RSA zero modulus only": `{"keys":[{"kty":"RSA","kid":"bad","n":"AA","e":"AQAB","alg":"RS256"}]}`,
+		"RSA 1024 bits only":    `{"keys":[` + string(mustJSON(t, jose.JSONWebKey{Key: smallRSAKey(t), KeyID: "small"})) + `]}`,
+		"not JSON":              `<html>`,
+		"an array":              `[]`,
 	} {
 		if ks, _, err := parseKeySet([]byte(body)); err == nil {
 			t.Errorf("%s: accepted, with %d keys", name, len(ks.Keys))
@@ -1706,6 +1708,7 @@ func TestFetcher_UnusableResponseKeepsTheCachedKeys(t *testing.T) {
 	}
 	encOnly := strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}`
 	for _, bad := range []string{`{}`, `{"keys":[]}`, `{"error":"x"}`, `{"keys":[{"kty":"AKP","kid":"pq"}]}`,
+		`{"keys":[{"kty":"RSA","kid":"bad","n":"AA","e":"AQAB","alg":"RS256"}]}`,
 		`{"keys":[` + encOnly + `]}`, `{"keys":[` + strings.Replace(encOnly, "ECDH-ES", "EdDSA", 1) + `]}`, `{"KEYS":[` + string(good[len(`{"keys":[`):len(good)-2]) + `]}`} {
 		mu.Lock()
 		body = []byte(bad)
@@ -2131,5 +2134,91 @@ func TestFetcher_LookupWaitsForAnInFlightRefreshOfAStaleSet(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("lookup %d did not finish", i+1)
 		}
+	}
+}
+
+func smallRSAKey(t *testing.T) *rsa.PublicKey {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // a key the parser must refuse
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &k.PublicKey
+}
+
+// An RSA key of 2048 bits is kept; shorter and degenerate ones are left out.
+func TestParseKeySet_RSAModulus(t *testing.T) {
+	full, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"keys":[` + string(mustJSON(t, jose.JSONWebKey{Key: &full.PublicKey, KeyID: "full", Algorithm: "RS256"})) + `,` +
+		string(mustJSON(t, jose.JSONWebKey{Key: smallRSAKey(t), KeyID: "small"})) + `,` +
+		`{"kty":"RSA","kid":"zero","n":"AA","e":"AQAB"}]}`
+	ks, skipped, err := parseKeySet([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "full" {
+		t.Errorf("kept %d keys", len(ks.Keys))
+	}
+	if got := skippedKinds(skipped); got != "small: RSA modulus shorter than 2048 bits | zero: RSA modulus shorter than 2048 bits" {
+		t.Errorf("skipped %q", got)
+	}
+}
+
+// A lookup whose caller goes away during the refresh does not start the
+// tenant's retry back-off: the next lookup refreshes the stale set, and a
+// withdrawn key is refused. The fetcher's own timeout does start it (see
+// TestFetcher_StalledRefreshFallsBackToTheCachedKeys).
+func TestFetcher_CancelledCallerDoesNotStartTheBackOff(t *testing.T) {
+	const interval = 200 * time.Millisecond
+	good, replacement := mustJSON(t, testKeySet(t)), otherKeySet(t)
+	var withdrawn, slow atomic.Bool
+	arrived := make(chan struct{}, 8)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := good
+		if withdrawn.Load() {
+			body = replacement
+		}
+		if slow.Load() {
+			arrived <- struct{}{}
+			<-r.Context().Done() // answer only after the caller has gone
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	f := NewFetcher(ts.URL, interval, nil, "")
+	f.minFetchInterval = 0
+	tenant := ContextWithTenantID(context.Background(), "shard-7")
+	if _, err := f.GetKey(tenant, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn.Store(true)
+	slow.Store(true)
+	time.Sleep(interval + 20*time.Millisecond)
+
+	// Two abandoned lookups: one cancelled, one past its own deadline.
+	cancelled, cancel := context.WithCancel(tenant)
+	go func() {
+		<-arrived
+		cancel()
+	}()
+	_, _ = f.GetKey(cancelled, "missing-kid")
+	short, cancelShort := context.WithTimeout(tenant, 30*time.Millisecond)
+	defer cancelShort()
+	_, _ = f.GetKey(short, "missing-kid")
+
+	// The endpoint answers again. The stale set is refreshed at once: the
+	// abandoned lookups started no back-off.
+	slow.Store(false)
+	if keys, err := f.GetKey(tenant, "test-kid"); err == nil {
+		t.Fatalf("a withdrawn key is returned after abandoned lookups: %d key(s)", len(keys))
+	}
+	if _, err := f.GetKey(tenant, "successor"); err != nil {
+		t.Errorf("the successor key: %v", err)
 	}
 }

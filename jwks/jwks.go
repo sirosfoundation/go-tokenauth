@@ -747,12 +747,17 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 		return false, fmt.Errorf("jwks: refusing to fetch for tenant %q (rate-limited or attempted too soon)", tenant)
 	}
 
+	callerCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, f.fetchTimeout)
 	defer cancel()
 	// A fetch that was admitted and then failed is noted when it ends,
-	// however long it took: the back-off counts from here.
+	// however long it took: the back-off counts from here. A fetch that
+	// ended because its caller went away (cancelled, or past the caller's
+	// own deadline) says nothing about the endpoint and is not noted:
+	// otherwise callers could keep a tenant's stale set in use by
+	// abandoning requests. The fetcher's own timeout does count.
 	defer func() {
-		if err != nil {
+		if err != nil && callerCtx.Err() == nil {
 			f.mu.Lock()
 			if el, ok := f.lruElems[tenant]; ok {
 				entry, _ := el.Value.(tenantLRUEntry)
@@ -980,6 +985,8 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 		switch {
 		case !key.IsPublic():
 			skip("not a public key")
+		case weakRSAKey(key.Key):
+			skip(fmt.Sprintf("RSA modulus shorter than %d bits", minRSABits))
 		case head.Use != "" && head.Use != "sig":
 			skip(fmt.Sprintf("use is %q, not \"sig\"", head.Use))
 		case head.Alg != "" && !algFitsKey(head.Alg, key.Key):
@@ -997,6 +1004,15 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 		return nil, nil, fmt.Errorf("the JWK Set has no usable key (%s)", skippedReport(skipped))
 	}
 	return ks, skipped, nil
+}
+
+// minRSABits is the smallest RSA modulus a signature is verified with (RFC
+// 7518 section 3.3). It also refuses degenerate moduli, which go-jose reads.
+const minRSABits = 2048
+
+func weakRSAKey(key any) bool {
+	k, ok := key.(*rsa.PublicKey)
+	return ok && (k.N == nil || k.N.BitLen() < minRSABits)
 }
 
 // algFitsKey reports whether alg is a signature algorithm that a key of
