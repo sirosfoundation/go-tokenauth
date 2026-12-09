@@ -838,10 +838,12 @@ const maxSkipReason = 120
 // that is not ("keys" missing or not an array, or no usable key in it) is an
 // error, so that a broken or empty response does not replace a cached set.
 func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err error) {
+	// go-jose's decoder throughout: it matches member names exactly and
+	// refuses duplicates, so "keys" is the member of that name and no other.
 	var raw struct {
-		Keys *[]json.RawMessage `json:"keys"`
+		Keys *[]josejson.RawMessage `json:"keys"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := josejson.Unmarshal(body, &raw); err != nil {
 		return nil, nil, err
 	}
 	if raw.Keys == nil {
@@ -853,11 +855,12 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 		// names exactly and refuses duplicates: what is said about a key
 		// must come from the members go-jose reads.
 		var head struct {
-			Kty    string    `json:"kty"`
-			Crv    string    `json:"crv"`
-			Kid    string    `json:"kid"`
-			Use    string    `json:"use"`
-			KeyOps *[]string `json:"key_ops"`
+			Kty    string              `json:"kty"`
+			Crv    string              `json:"crv"`
+			Kid    string              `json:"kid"`
+			Use    string              `json:"use"`
+			Alg    string              `json:"alg"`
+			KeyOps josejson.RawMessage `json:"key_ops"`
 		}
 		if josejson.Unmarshal(entry, &head) != nil {
 			// Keep the kid where it can be read on its own, so that the
@@ -893,8 +896,10 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 			skip("not a public key")
 		case head.Use != "" && head.Use != "sig":
 			skip(fmt.Sprintf("use is %q, not \"sig\"", head.Use))
-		case head.KeyOps != nil && !containsString(*head.KeyOps, "verify"):
-			skip(`key_ops does not include "verify"`)
+		case head.Alg != "" && !signatureAlgorithms[head.Alg]:
+			skip(fmt.Sprintf("alg %q is not a signature algorithm", head.Alg))
+		case head.KeyOps != nil && !keyOpsAllowVerify(head.KeyOps):
+			skip(`key_ops is not a list that includes "verify"`)
 		default:
 			ks.Keys = append(ks.Keys, key)
 		}
@@ -908,9 +913,24 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 	return ks, skipped, nil
 }
 
-func containsString(list []string, want string) bool {
-	for _, s := range list {
-		if s == want {
+// signatureAlgorithms are the JWS algorithms of the key types go-jose
+// reads. A key that declares another "alg" (a key agreement or key wrapping
+// algorithm, say) is not a signature verification key.
+var signatureAlgorithms = map[string]bool{
+	"ES256": true, "ES384": true, "ES512": true, "EdDSA": true,
+	"RS256": true, "RS384": true, "RS512": true,
+	"PS256": true, "PS384": true, "PS512": true,
+}
+
+// keyOpsAllowVerify reports whether a "key_ops" member that is present is a
+// list of strings that includes "verify". A null or any other value is not.
+func keyOpsAllowVerify(raw josejson.RawMessage) bool {
+	var ops []string
+	if josejson.Unmarshal(raw, &ops) != nil || ops == nil {
+		return false
+	}
+	for _, op := range ops {
+		if op == "verify" {
 			return true
 		}
 	}

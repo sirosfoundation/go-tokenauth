@@ -1475,6 +1475,15 @@ func rolloverJWKS(t *testing.T, extra ...string) []byte {
 	return []byte(`{"keys":[` + strings.Join(keys, ",") + `]}`)
 }
 
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 // skippedKinds lists "kid: reason" for each skipped key.
 func skippedKinds(skipped []skippedKey) string {
 	parts := make([]string, len(skipped))
@@ -1581,6 +1590,10 @@ func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
 		entry(pub("enc", "enc"), ""),
 		entry(pub("ops-sign", ""), `,"key_ops":["sign"]`),
 		entry(pub("ops-none", ""), `,"key_ops":[]`),
+		entry(pub("ops-null", ""), `,"key_ops":null`),
+		entry(pub("ops-string", ""), `,"key_ops":"verify"`),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "ecdh", Algorithm: "ECDH-ES"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "es256", Algorithm: "ES256"}, ""),
 		entry(jose.JSONWebKey{Key: priv, KeyID: "private"}, ""),
 		entry(jose.JSONWebKey{Key: []byte("0123456789abcdef0123456789abcdef"), KeyID: "symmetric"}, ""),
 		entry(pub("ops-verify", ""), `,"key_ops":["sign","verify"]`),
@@ -1597,11 +1610,13 @@ func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
 			t.Errorf("kept %s, which is not a public key", k.KeyID)
 		}
 	}
-	if got := strings.Join(kept, ","); got != "test-kid,ops-verify,no-use" {
+	if got := strings.Join(kept, ","); got != "test-kid,es256,ops-verify,no-use" {
 		t.Errorf("kept %s", got)
 	}
 	got := skippedKinds(skipped[4:])
-	want := `enc: use is "enc", not "sig" | ops-sign: key_ops does not include "verify" | ops-none: key_ops does not include "verify" | private: not a public key | symmetric: not a public key`
+	const ops = `key_ops is not a list that includes "verify"`
+	want := `enc: use is "enc", not "sig" | ops-sign: ` + ops + ` | ops-none: ` + ops + ` | ops-null: ` + ops + ` | ops-string: ` + ops +
+		` | ecdh: alg "ECDH-ES" is not a signature algorithm | private: not a public key | symmetric: not a public key`
 	if got != want {
 		t.Errorf("skipped %q, want %q", got, want)
 	}
@@ -1618,6 +1633,10 @@ func TestParseKeySet_UnusableDocument(t *testing.T) {
 		"an error document":    `{"error":"temporarily_unavailable"}`,
 		"keys is null":         `{"keys":null}`,
 		"keys is not an array": `{"keys":"nope"}`,
+		"KEYS in another case": `{"KEYS":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `]}`,
+		"keys twice":           `{"keys":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `],"keys":[]}`,
+		"encryption alg only":  `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}]}`,
+		"null key_ops only":    `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "n"})), "}") + `,"key_ops":null}]}`,
 		"empty keys":           `{"keys":[]}`,
 		"unsupported only":     `{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`,
 		"malformed only":       `{"keys":[{"kty":"EC","kid":"bad","crv":"P-256"}]}`,
@@ -1656,7 +1675,9 @@ func TestFetcher_UnusableResponseKeepsTheCachedKeys(t *testing.T) {
 	if err := f.fetch(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{`{}`, `{"keys":[]}`, `{"error":"x"}`, `{"keys":[{"kty":"AKP","kid":"pq"}]}`} {
+	encOnly := strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}`
+	for _, bad := range []string{`{}`, `{"keys":[]}`, `{"error":"x"}`, `{"keys":[{"kty":"AKP","kid":"pq"}]}`,
+		`{"keys":[` + encOnly + `]}`, `{"KEYS":[` + string(good[len(`{"keys":[`):len(good)-2]) + `]}`} {
 		mu.Lock()
 		body = []byte(bad)
 		mu.Unlock()
