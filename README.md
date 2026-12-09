@@ -72,7 +72,7 @@ The validator keeps the keys of the authorization server's JWK Set that a token 
 
 - keys of a type or curve it does not support (`AKP`/ML-DSA, `OKP` Ed448, Brainpool curves), so an authorization server can publish a key of a new algorithm next to its current ones;
 - keys that do not decode;
-- keys that are not for verifying signatures (`use` other than `sig`, `key_ops` without `verify`, an `alg` that is not a signature algorithm, private and symmetric keys).
+- keys that are not for verifying signatures (`use` other than `sig`, `key_ops` without `verify`, an `alg` that is not a signature algorithm of the key, private and symmetric keys).
 
 Left-out keys are logged at warning level through `log/slog`, once per tenant and again when the list changes. A token whose `kid` names such a key is refused, with the reason in the error.
 

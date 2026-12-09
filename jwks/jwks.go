@@ -6,6 +6,10 @@ package jwks
 import (
 	"container/list"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -896,8 +900,8 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 			skip("not a public key")
 		case head.Use != "" && head.Use != "sig":
 			skip(fmt.Sprintf("use is %q, not \"sig\"", head.Use))
-		case head.Alg != "" && !signatureAlgorithms[head.Alg]:
-			skip(fmt.Sprintf("alg %q is not a signature algorithm", head.Alg))
+		case head.Alg != "" && !algFitsKey(head.Alg, key.Key):
+			skip(fmt.Sprintf("alg %q is not a signature algorithm of this key", head.Alg))
 		case head.KeyOps != nil && !keyOpsAllowVerify(head.KeyOps):
 			skip(`key_ops is not a list that includes "verify"`)
 		default:
@@ -913,13 +917,30 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 	return ks, skipped, nil
 }
 
-// signatureAlgorithms are the JWS algorithms of the key types go-jose
-// reads. A key that declares another "alg" (a key agreement or key wrapping
-// algorithm, say) is not a signature verification key.
-var signatureAlgorithms = map[string]bool{
-	"ES256": true, "ES384": true, "ES512": true, "EdDSA": true,
-	"RS256": true, "RS384": true, "RS512": true,
-	"PS256": true, "PS384": true, "PS512": true,
+// algFitsKey reports whether alg is a signature algorithm that a key of
+// this type and curve verifies. A key that declares another "alg" (a key
+// agreement algorithm, or a signature algorithm of another key type) verifies
+// no token.
+func algFitsKey(alg string, key any) bool {
+	switch k := key.(type) {
+	case *ecdsa.PublicKey:
+		switch alg {
+		case "ES256":
+			return k.Curve == elliptic.P256()
+		case "ES384":
+			return k.Curve == elliptic.P384()
+		case "ES512":
+			return k.Curve == elliptic.P521()
+		}
+	case ed25519.PublicKey:
+		return alg == "EdDSA"
+	case *rsa.PublicKey:
+		switch alg {
+		case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
+			return true
+		}
+	}
+	return false
 }
 
 // keyOpsAllowVerify reports whether a "key_ops" member that is present is a

@@ -3,8 +3,10 @@ package jwks
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1593,6 +1595,9 @@ func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
 		entry(pub("ops-null", ""), `,"key_ops":null`),
 		entry(pub("ops-string", ""), `,"key_ops":"verify"`),
 		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "ecdh", Algorithm: "ECDH-ES"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "p256-as-eddsa", Algorithm: "EdDSA"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "p256-as-es384", Algorithm: "ES384"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "p256-as-rs256", Algorithm: "RS256"}, ""),
 		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "es256", Algorithm: "ES256"}, ""),
 		entry(jose.JSONWebKey{Key: priv, KeyID: "private"}, ""),
 		entry(jose.JSONWebKey{Key: []byte("0123456789abcdef0123456789abcdef"), KeyID: "symmetric"}, ""),
@@ -1616,7 +1621,10 @@ func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
 	got := skippedKinds(skipped[4:])
 	const ops = `key_ops is not a list that includes "verify"`
 	want := `enc: use is "enc", not "sig" | ops-sign: ` + ops + ` | ops-none: ` + ops + ` | ops-null: ` + ops + ` | ops-string: ` + ops +
-		` | ecdh: alg "ECDH-ES" is not a signature algorithm | private: not a public key | symmetric: not a public key`
+		` | ecdh: alg "ECDH-ES" is not a signature algorithm of this key` +
+		` | p256-as-eddsa: alg "EdDSA" is not a signature algorithm of this key` +
+		` | p256-as-es384: alg "ES384" is not a signature algorithm of this key` +
+		` | p256-as-rs256: alg "RS256" is not a signature algorithm of this key | private: not a public key | symmetric: not a public key`
 	if got != want {
 		t.Errorf("skipped %q, want %q", got, want)
 	}
@@ -1677,7 +1685,7 @@ func TestFetcher_UnusableResponseKeepsTheCachedKeys(t *testing.T) {
 	}
 	encOnly := strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}`
 	for _, bad := range []string{`{}`, `{"keys":[]}`, `{"error":"x"}`, `{"keys":[{"kty":"AKP","kid":"pq"}]}`,
-		`{"keys":[` + encOnly + `]}`, `{"KEYS":[` + string(good[len(`{"keys":[`):len(good)-2]) + `]}`} {
+		`{"keys":[` + encOnly + `]}`, `{"keys":[` + strings.Replace(encOnly, "ECDH-ES", "EdDSA", 1) + `]}`, `{"KEYS":[` + string(good[len(`{"keys":[`):len(good)-2]) + `]}`} {
 		mu.Lock()
 		body = []byte(bad)
 		mu.Unlock()
@@ -1783,5 +1791,37 @@ func TestFetcher_LogsSkippedKeysOncePerTenant(t *testing.T) {
 	refresh("a")
 	if len(logged) != 2 {
 		t.Errorf("logged %d times, want 2: %q", len(logged), logged)
+	}
+}
+
+// Each signature algorithm fits the keys of its own type and curve only.
+func TestAlgFitsKey(t *testing.T) {
+	ec := func(c elliptic.Curve) any {
+		k, err := ecdsa.GenerateKey(c, rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Public()
+	}
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]any{"P-256": ec(elliptic.P256()), "P-384": ec(elliptic.P384()), "P-521": ec(elliptic.P521()), "Ed25519": edPub, "RSA": rsaKey.Public()}
+	fits := map[string]string{
+		"ES256": "P-256", "ES384": "P-384", "ES512": "P-521", "EdDSA": "Ed25519",
+		"RS256": "RSA", "RS384": "RSA", "RS512": "RSA", "PS256": "RSA", "PS384": "RSA", "PS512": "RSA",
+		"ECDH-ES": "", "HS256": "", "none": "", "ML-DSA-44": "",
+	}
+	for alg, want := range fits {
+		for name, key := range keys {
+			if got := algFitsKey(alg, key); got != (name == want) {
+				t.Errorf("algFitsKey(%s, %s key) = %v", alg, name, got)
+			}
+		}
 	}
 }

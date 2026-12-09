@@ -96,19 +96,36 @@ func TestValidator_TwoKeysUnderOneKid(t *testing.T) {
 	}
 }
 
-// A key that declares an "alg" verifies tokens of that algorithm only.
+// A key that declares an "alg" verifies tokens of that algorithm only. A key
+// declared for an algorithm its type cannot sign with is left out of the key
+// set, so its tokens are refused with that reason.
 func TestValidator_KeyAlgIsHonoured(t *testing.T) {
-	key := mustKey(t, elliptic.P256())
+	key, other := mustKey(t, elliptic.P256()), mustKey(t, elliptic.P256())
 	token := signToken(t, gojose.ES256, key, "k")
+	usable := gojose.JSONWebKey{Key: other.Public(), KeyID: "other", Use: "sig"}
 
-	declared := serveJWKS(t, mustJWKS(t, gojose.JSONWebKey{Key: key.Public(), KeyID: "k", Algorithm: "ES384"}))
+	declared := serveJWKS(t, mustJWKS(t, usable, gojose.JSONWebKey{Key: key.Public(), KeyID: "k", Algorithm: "ES384"}))
 	_, err := declared.Validate(context.Background(), token)
-	if err == nil || !strings.Contains(err.Error(), `no key for algorithm "ES256"`) {
-		t.Errorf("an ES256 token under a key declared for ES384: %v", err)
+	if err == nil || !strings.Contains(err.Error(), `alg "ES384" is not a signature algorithm of this key`) {
+		t.Errorf("an ES256 token under a P-256 key declared for ES384: %v", err)
 	}
-	matching := serveJWKS(t, mustJWKS(t, gojose.JSONWebKey{Key: key.Public(), KeyID: "k", Algorithm: "ES256"}))
+	matching := serveJWKS(t, mustJWKS(t, usable, gojose.JSONWebKey{Key: key.Public(), KeyID: "k", Algorithm: "ES256"}))
 	if _, err := matching.Validate(context.Background(), token); err != nil {
 		t.Errorf("an ES256 token under a key declared for ES256: %v", err)
+	}
+
+	// The check at verification, on keys as the fetcher never hands them out.
+	tok, err := jwt.ParseSigned(token, []gojose.SignatureAlgorithm{gojose.ES256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ac claims.AccessTokenClaims
+	err = verifyWithKeys(tok, []gojose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "ES384"}}, &ac)
+	if err == nil || !strings.Contains(err.Error(), `no key for algorithm "ES256"`) {
+		t.Errorf("verifyWithKeys with a key declared for ES384: %v", err)
+	}
+	if err := verifyWithKeys(tok, []gojose.JSONWebKey{{Key: key.Public(), KeyID: "k"}}, &ac); err != nil {
+		t.Errorf("verifyWithKeys with a key that declares no alg: %v", err)
 	}
 }
 
