@@ -1399,13 +1399,16 @@ func TestFetcher_Fetch_AdmissionShardingIsolatesFloodedTenants(t *testing.T) {
 func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 	ks := testKeySet(t)
 	release := make(chan struct{})
+	arrived := make(chan struct{})
 	var reqCount int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Hold only victim-tenant's FIRST request (its original attempt)
 		// open. Chosen by tenant, not by arrival order: the victim's fetch
 		// registers as in flight before its request reaches the server, so
-		// the evictor's request can arrive first.
+		// the evictor's request can arrive first. reqCount counts the
+		// victim's requests.
 		if r.Header.Get("X-Tenant-ID") == "victim-tenant" && atomic.AddInt32(&reqCount, 1) == 1 {
+			close(arrived)
 			<-release
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1438,6 +1441,15 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
+	// The victim's request has reached the server, so its slot is admitted
+	// and its response is still to come: only now does an eviction land
+	// "while in flight". (In flight is registered before admission.)
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for victim-tenant's request to reach the server")
+	}
+
 	// Admit an unrelated tenant — with cacheCapacity=1, this evicts
 	// victim-tenant's slot while its own fetch is still in flight.
 	if err := f.fetch(ContextWithTenantID(context.Background(), "evictor-tenant")); err != nil {
@@ -1455,6 +1467,10 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 	}
 	if ks := f.KeySet("victim-tenant"); ks == nil {
 		t.Error("expected victim-tenant's keys to be present in the cache after the retry committed")
+	}
+	// The discarded response was followed by a second request: the retry.
+	if got := atomic.LoadInt32(&reqCount); got != 2 {
+		t.Errorf("victim-tenant made %d requests, want 2 (the original and the retry)", got)
 	}
 }
 
