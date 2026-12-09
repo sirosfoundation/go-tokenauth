@@ -752,7 +752,7 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 	defer cancel()
 	// A fetch that was admitted and then failed is noted when it ends,
 	// however long it took: the back-off counts from here. A fetch that
-	// ended because its caller went away (cancelled, or past the caller's
+	// ended because its caller went away (canceled, or past the caller's
 	// own deadline) says nothing about the endpoint and is not noted:
 	// otherwise callers could keep a tenant's stale set in use by
 	// abandoning requests. The fetcher's own timeout does count.

@@ -2201,13 +2201,13 @@ func TestFetcher_CancelledCallerDoesNotStartTheBackOff(t *testing.T) {
 	slow.Store(true)
 	time.Sleep(interval + 20*time.Millisecond)
 
-	// Two abandoned lookups: one cancelled, one past its own deadline.
-	cancelled, cancel := context.WithCancel(tenant)
+	// Two abandoned lookups: one canceled, one past its own deadline.
+	canceled, cancel := context.WithCancel(tenant)
 	go func() {
 		<-arrived
 		cancel()
 	}()
-	_, _ = f.GetKey(cancelled, "missing-kid")
+	_, _ = f.GetKey(canceled, "missing-kid")
 	short, cancelShort := context.WithTimeout(tenant, 30*time.Millisecond)
 	defer cancelShort()
 	_, _ = f.GetKey(short, "missing-kid")
