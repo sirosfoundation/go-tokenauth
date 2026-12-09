@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	josejson "github.com/go-jose/go-jose/v4/json"
 )
 
 // maxCachedTenants bounds the per-tenant key cache. The cache key comes
@@ -766,7 +767,10 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []string, err err
 			Crv string `json:"crv"`
 			Kid string `json:"kid"`
 		}
-		if json.Unmarshal(entry, &head) != nil || !unsupportedKey(head.Kty, head.Crv, keyErr) {
+		// Read kty and crv with go-jose's own decoder, which matches member
+		// names exactly and refuses duplicates: the classification must
+		// read the same members go-jose read when it failed.
+		if josejson.Unmarshal(entry, &head) != nil || !unsupportedKey(head.Kty, head.Crv, keyErr) {
 			return nil, nil, fmt.Errorf("key %d: %w", i, keyErr)
 		}
 		skipped = append(skipped, fmt.Sprintf("kid=%q kty=%q crv=%q", head.Kid, head.Kty, head.Crv))

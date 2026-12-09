@@ -1517,7 +1517,13 @@ func TestParseKeySet_MalformedKeyFailsTheSet(t *testing.T) {
 		"OKP with an empty curve":      `{"kty":"OKP","kid":"bad","crv":"","x":"AAAA"}`,
 		"a curve that is not a string": `{"kty":"EC","kid":"bad","crv":7}`,
 		"no kty":                       `{"kid":"bad"}`,
-		"not an object":                `"nope"`,
+		// Member names match exactly, as in go-jose: a second spelling
+		// cannot turn a malformed key into an unsupported one.
+		"P-256 with a CRV of another case": `{"kty":"EC","kid":"bad","crv":"P-256","CRV":"BP-384"}`,
+		"RSA with a Kty of another case":   `{"kty":"RSA","kid":"bad","e":"AQAB","Kty":"future"}`,
+		"a duplicate crv":                  `{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`,
+		"only a KTY of another case":       `{"KTY":"future","kid":"bad"}`,
+		"not an object":                    `"nope"`,
 	} {
 		if _, _, err := parseKeySet(rolloverJWKS(t, bad)); err == nil {
 			t.Errorf("%s: the set was accepted", name)
