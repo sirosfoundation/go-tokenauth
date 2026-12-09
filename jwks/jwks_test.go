@@ -3,8 +3,10 @@ package jwks
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1397,15 +1399,27 @@ func TestFetcher_Fetch_AdmissionShardingIsolatesFloodedTenants(t *testing.T) {
 func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 	ks := testKeySet(t)
 	release := make(chan struct{})
+	arrived := make(chan struct{})
 	var reqCount int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if atomic.AddInt32(&reqCount, 1) == 1 {
-			<-release // hold only the FIRST request (victim-tenant's original attempt) open
+		// Hold only victim-tenant's FIRST request (its original attempt)
+		// open. Chosen by tenant, not by arrival order: the victim's fetch
+		// registers as in flight before its request reaches the server, so
+		// the evictor's request can arrive first. reqCount counts the
+		// victim's requests.
+		if r.Header.Get("X-Tenant-ID") == "victim-tenant" && atomic.AddInt32(&reqCount, 1) == 1 {
+			close(arrived)
+			<-release
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ks)
 	}))
 	t.Cleanup(ts.Close)
+	// Whatever way the test ends, the held request is let go before
+	// ts.Close (cleanups run last-registered first), which waits for it.
+	var releaseOnce sync.Once
+	releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseHeld)
 
 	f := NewFetcher(ts.URL, 0, nil, "")
 	f.cacheCapacity = 1 // any other admission evicts victim-tenant's sole slot
@@ -1432,6 +1446,15 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
+	// The victim's request has reached the server, so its slot is admitted
+	// and its response is still to come: only now does an eviction land
+	// "while in flight". (In flight is registered before admission.)
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for victim-tenant's request to reach the server")
+	}
+
 	// Admit an unrelated tenant — with cacheCapacity=1, this evicts
 	// victim-tenant's slot while its own fetch is still in flight.
 	if err := f.fetch(ContextWithTenantID(context.Background(), "evictor-tenant")); err != nil {
@@ -1443,12 +1466,16 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 
 	// Release victim-tenant's held response — it must retry and succeed,
 	// not return a spurious error.
-	close(release)
+	releaseHeld()
 	if err := <-victimDone; err != nil {
 		t.Errorf("expected victim-tenant's fetch to succeed via retry after its slot was evicted mid-flight, got: %v", err)
 	}
 	if ks := f.KeySet("victim-tenant"); ks == nil {
 		t.Error("expected victim-tenant's keys to be present in the cache after the retry committed")
+	}
+	// The discarded response was followed by a second request: the retry.
+	if got := atomic.LoadInt32(&reqCount); got != 2 {
+		t.Errorf("victim-tenant made %d requests, want 2 (the original and the retry)", got)
 	}
 }
 
@@ -1471,6 +1498,24 @@ func rolloverJWKS(t *testing.T, extra ...string) []byte {
 	return []byte(`{"keys":[` + strings.Join(keys, ",") + `]}`)
 }
 
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// skippedKinds lists "kid: reason" for each skipped key.
+func skippedKinds(skipped []skippedKey) string {
+	parts := make([]string, len(skipped))
+	for i, s := range skipped {
+		parts[i] = s.kid + ": " + s.reason
+	}
+	return strings.Join(parts, " | ")
+}
+
 // A key set with keys of unsupported kinds keeps its supported keys (RFC
 // 7517 section 5), and names the ones it left out.
 func TestParseKeySet_SkipsUnsupportedKeys(t *testing.T) {
@@ -1481,63 +1526,208 @@ func TestParseKeySet_SkipsUnsupportedKeys(t *testing.T) {
 	if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "test-kid" {
 		t.Fatalf("keys = %+v, want the ES256 key only", ks.Keys)
 	}
-	want := []string{
-		`kid="pq" kty="AKP" crv=""`,
-		`kid="ed448" kty="OKP" crv="Ed448"`,
-		`kid="bp" kty="EC" crv="BP-384"`,
-		`kid="unknown" kty="future" crv=""`,
+	want := "pq: unsupported key type | ed448: unsupported key type | bp: unsupported key type | unknown: unsupported key type"
+	if got := skippedKinds(skipped); got != want {
+		t.Errorf("skipped = %q, want %q", got, want)
 	}
-	if strings.Join(skipped, "|") != strings.Join(want, "|") {
-		t.Errorf("skipped = %q, want %q", skipped, want)
+	if r := skippedReport(skipped); !strings.Contains(r, `kid="bp" kty="EC" crv="BP-384": unsupported key type`) {
+		t.Errorf("report = %q", r)
 	}
 
-	// A set of supported keys only, and an empty one, skip nothing.
+	// A set of supported keys only skips nothing.
 	plain, err := json.Marshal(testKeySet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, body := range []string{string(plain), `{"keys":[]}`, `{}`} {
-		if _, skipped, err := parseKeySet([]byte(body)); err != nil || len(skipped) != 0 {
-			t.Errorf("%s: skipped %v, err %v", body, skipped, err)
+	if _, skipped, err := parseKeySet(plain); err != nil || len(skipped) != 0 {
+		t.Errorf("plain set: skipped %v, err %v", skipped, err)
+	}
+}
+
+// An entry that does not decode is left out like an unsupported one: it does
+// not take the keys next to it down. It is told apart in the reason, also
+// when it carries a second spelling of a member (go-jose matches member
+// names exactly and refuses duplicates).
+func TestParseKeySet_MalformedKeyIsSkipped(t *testing.T) {
+	for name, tc := range map[string]struct{ entry, reason string }{
+		"EC P-256 without coordinates":     {`{"kty":"EC","kid":"bad","crv":"P-256"}`, "malformed"},
+		"EC P-256 with a short x":          {`{"kty":"EC","kid":"bad","crv":"P-256","x":"AAAA","y":"AAAA"}`, "malformed"},
+		"Ed25519 with a short x":           {`{"kty":"OKP","kid":"bad","crv":"Ed25519","x":"AAAA"}`, "malformed"},
+		"RSA without a modulus":            {`{"kty":"RSA","kid":"bad","e":"AQAB"}`, "malformed"},
+		"EC without a curve":               {`{"kty":"EC","kid":"bad"}`, "malformed"},
+		"OKP without a curve":              {`{"kty":"OKP","kid":"bad"}`, "malformed"},
+		"no kty":                           {`{"kid":"bad"}`, "malformed"},
+		"P-256 with a CRV of another case": {`{"kty":"EC","kid":"bad","crv":"P-256","CRV":"BP-384"}`, "malformed"},
+		"a duplicate crv":                  {`{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`, "not a JWK"},
+		"a curve that is not a string":     {`{"kty":"EC","kid":"bad","crv":7}`, "not a JWK"},
+		"not an object":                    {`"nope"`, "not a JWK"},
+		"two kids":                         {`{"kty":"EC","kid":"bad","kid":"worse","crv":7}`, "not a JWK"},
+	} {
+		ks, skipped, err := parseKeySet(rolloverJWKS(t, tc.entry))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "test-kid" {
+			t.Errorf("%s: keys = %+v, want the ES256 key only", name, ks.Keys)
+		}
+		last := skipped[len(skipped)-1]
+		if len(skipped) != 5 || !strings.HasPrefix(last.reason, tc.reason) {
+			t.Errorf("%s: skipped %q, want the last one %s", name, skippedKinds(skipped), tc.reason)
+		}
+		// The entry is named by its kid, unless it has none or states a
+		// member twice (the decoder refuses such an entry as a whole).
+		wantKid := "bad"
+		if name == "not an object" || name == "two kids" || name == "a duplicate crv" {
+			wantKid = ""
+		}
+		if last.kid != wantKid {
+			t.Errorf("%s: kid = %q, want %q", name, last.kid, wantKid)
+		}
+		if len(last.reason) > len("malformed: ")+maxSkipReason {
+			t.Errorf("%s: reason of %d bytes", name, len(last.reason))
 		}
 	}
 }
 
-// A key of a supported kind that does not decode, or an entry that is not a
-// key at all, still fails the set: that is a broken document.
-func TestParseKeySet_MalformedKeyFailsTheSet(t *testing.T) {
-	for name, bad := range map[string]string{
-		"EC P-256 without coordinates": `{"kty":"EC","kid":"bad","crv":"P-256"}`,
-		"EC P-256 with a short x":      `{"kty":"EC","kid":"bad","crv":"P-256","x":"AAAA","y":"AAAA"}`,
-		"Ed25519 with a short x":       `{"kty":"OKP","kid":"bad","crv":"Ed25519","x":"AAAA"}`,
-		"RSA without a modulus":        `{"kty":"RSA","kid":"bad","e":"AQAB"}`,
-		"EC without a curve":           `{"kty":"EC","kid":"bad"}`,
-		"EC with an empty curve":       `{"kty":"EC","kid":"bad","crv":"","x":"AAAA","y":"AAAA"}`,
-		"OKP without a curve":          `{"kty":"OKP","kid":"bad"}`,
-		"OKP with an empty curve":      `{"kty":"OKP","kid":"bad","crv":"","x":"AAAA"}`,
-		"a curve that is not a string": `{"kty":"EC","kid":"bad","crv":7}`,
-		"no kty":                       `{"kid":"bad"}`,
-		// Member names match exactly, as in go-jose: a second spelling
-		// cannot turn a malformed key into an unsupported one.
-		"P-256 with a CRV of another case": `{"kty":"EC","kid":"bad","crv":"P-256","CRV":"BP-384"}`,
-		"RSA with a Kty of another case":   `{"kty":"RSA","kid":"bad","e":"AQAB","Kty":"future"}`,
-		"a duplicate crv":                  `{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`,
-		"only a KTY of another case":       `{"KTY":"future","kid":"bad"}`,
-		"not an object":                    `"nope"`,
-	} {
-		if _, _, err := parseKeySet(rolloverJWKS(t, bad)); err == nil {
-			t.Errorf("%s: the set was accepted", name)
+// Only keys a signature can be verified with are kept: an encryption key, a
+// key whose key_ops leaves out "verify", a private key and a symmetric key
+// are left out, and never verify a token.
+func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := func(k jose.JSONWebKey, extra string) string {
+		t.Helper()
+		b, err := json.Marshal(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(string(b), "}") + extra + "}"
+	}
+	pub := func(kid, use string) jose.JSONWebKey {
+		return jose.JSONWebKey{Key: priv.Public(), KeyID: kid, Use: use}
+	}
+	body := rolloverJWKS(t,
+		entry(pub("enc", "enc"), ""),
+		entry(pub("ops-sign", ""), `,"key_ops":["sign"]`),
+		entry(pub("ops-none", ""), `,"key_ops":[]`),
+		entry(pub("ops-null", ""), `,"key_ops":null`),
+		entry(pub("ops-string", ""), `,"key_ops":"verify"`),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "ecdh", Algorithm: "ECDH-ES"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "p256-as-eddsa", Algorithm: "EdDSA"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "p256-as-es384", Algorithm: "ES384"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "p256-as-rs256", Algorithm: "RS256"}, ""),
+		entry(jose.JSONWebKey{Key: priv.Public(), KeyID: "es256", Algorithm: "ES256"}, ""),
+		entry(jose.JSONWebKey{Key: priv, KeyID: "private"}, ""),
+		entry(jose.JSONWebKey{Key: []byte("0123456789abcdef0123456789abcdef"), KeyID: "symmetric"}, ""),
+		entry(pub("ops-verify", ""), `,"key_ops":["sign","verify"]`),
+		entry(pub("no-use", ""), ""),
+	)
+	ks, skipped, err := parseKeySet(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, k := range ks.Keys {
+		kept = append(kept, k.KeyID)
+		if !k.IsPublic() {
+			t.Errorf("kept %s, which is not a public key", k.KeyID)
 		}
 	}
-	if _, _, err := parseKeySet([]byte(`{"keys":"nope"}`)); err == nil {
-		t.Error("a keys member that is not an array was accepted")
+	if got := strings.Join(kept, ","); got != "test-kid,es256,ops-verify,no-use" {
+		t.Errorf("kept %s", got)
+	}
+	got := skippedKinds(skipped[4:])
+	const ops = `key_ops is not a list that includes "verify"`
+	want := `enc: use is "enc", not "sig" | ops-sign: ` + ops + ` | ops-none: ` + ops + ` | ops-null: ` + ops + ` | ops-string: ` + ops +
+		` | ecdh: alg "ECDH-ES" is not a signature algorithm of this key` +
+		` | p256-as-eddsa: alg "EdDSA" is not a signature algorithm of this key` +
+		` | p256-as-es384: alg "ES384" is not a signature algorithm of this key` +
+		` | p256-as-rs256: alg "RS256" is not a signature algorithm of this key | private: not a public key | symmetric: not a public key`
+	if got != want {
+		t.Errorf("skipped %q, want %q", got, want)
+	}
+	// Nothing of the private or symmetric key material is in the report.
+	if r := skippedReport(skipped); strings.Contains(r, "0123456789abcdef") || strings.Contains(r, `"d"`) {
+		t.Errorf("report carries key material: %s", r)
+	}
+}
+
+// A response that is not a JWK Set, or has no usable key, is an error.
+func TestParseKeySet_UnusableDocument(t *testing.T) {
+	for name, body := range map[string]string{
+		"no keys member":        `{}`,
+		"an error document":     `{"error":"temporarily_unavailable"}`,
+		"keys is null":          `{"keys":null}`,
+		"keys is not an array":  `{"keys":"nope"}`,
+		"KEYS in another case":  `{"KEYS":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `]}`,
+		"keys twice":            `{"keys":[` + string(mustJSON(t, testKeySet(t).Keys[0])) + `],"keys":[]}`,
+		"encryption alg only":   `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}]}`,
+		"null key_ops only":     `{"keys":[` + strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "n"})), "}") + `,"key_ops":null}]}`,
+		"empty keys":            `{"keys":[]}`,
+		"unsupported only":      `{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`,
+		"malformed only":        `{"keys":[{"kty":"EC","kid":"bad","crv":"P-256"}]}`,
+		"RSA zero modulus only": `{"keys":[{"kty":"RSA","kid":"bad","n":"AA","e":"AQAB","alg":"RS256"}]}`,
+		"RSA 1024 bits only":    `{"keys":[` + string(mustJSON(t, jose.JSONWebKey{Key: smallRSAKey(t), KeyID: "small"})) + `]}`,
+		"not JSON":              `<html>`,
+		"an array":              `[]`,
+	} {
+		if ks, _, err := parseKeySet([]byte(body)); err == nil {
+			t.Errorf("%s: accepted, with %d keys", name, len(ks.Keys))
+		}
+	}
+	// The error names what was skipped.
+	_, _, err := parseKeySet([]byte(`{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`))
+	if err == nil || !strings.Contains(err.Error(), `kid="pq"`) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A broken or empty response on refresh leaves the cached keys in place.
+func TestFetcher_UnusableResponseKeepsTheCachedKeys(t *testing.T) {
+	good, err := json.Marshal(testKeySet(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	body := good
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	f := NewFetcher(ts.URL, 0, nil, "")
+	f.minFetchInterval = 0
+	if err := f.fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	encOnly := strings.TrimSuffix(string(mustJSON(t, jose.JSONWebKey{Key: testKeySet(t).Keys[0].Key, KeyID: "e"})), "}") + `,"alg":"ECDH-ES"}`
+	for _, bad := range []string{`{}`, `{"keys":[]}`, `{"error":"x"}`, `{"keys":[{"kty":"AKP","kid":"pq"}]}`,
+		`{"keys":[{"kty":"RSA","kid":"bad","n":"AA","e":"AQAB","alg":"RS256"}]}`,
+		`{"keys":[` + encOnly + `]}`, `{"keys":[` + strings.Replace(encOnly, "ECDH-ES", "EdDSA", 1) + `]}`, `{"KEYS":[` + string(good[len(`{"keys":[`):len(good)-2]) + `]}`} {
+		mu.Lock()
+		body = []byte(bad)
+		mu.Unlock()
+		if err := f.fetch(context.Background()); err == nil {
+			t.Errorf("%s: the refresh succeeded", bad)
+		}
+		if keys, err := f.GetKey(context.Background(), "test-kid"); err != nil || len(keys) != 1 {
+			t.Errorf("%s: the cached key is gone: %v", bad, err)
+		}
 	}
 }
 
 // Through the fetcher: tokens signed with the current key keep validating
 // while the set also carries keys of a new algorithm.
 func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
-	body := rolloverJWKS(t)
+	// "test-kid" names the usable key and, as its successor of a new
+	// algorithm would, a key that is left out.
+	body := rolloverJWKS(t, `{"kty":"AKP","kid":"test-kid","alg":"ML-DSA-44","pub":"AAAA"}`, `{"kty":"EC","kid":"odd","crv":7}`)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
@@ -1546,13 +1736,31 @@ func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
 
 	f := NewFetcher(ts.URL, 0, nil, "")
 	f.minFetchInterval = 0
+	// The first lookup, on a cold cache, already finds the usable key.
 	key, err := f.GetKey(context.Background(), "test-kid")
-	if err != nil || key == nil {
-		t.Fatalf("GetKey(test-kid) = %v, %v", key, err)
+	if err != nil || len(key) != 1 {
+		t.Fatalf("GetKey(test-kid) on a cold cache = %v, %v", key, err)
 	}
-	// A skipped key is simply not there.
-	if _, err := f.GetKey(context.Background(), "pq"); err == nil {
-		t.Error("GetKey(pq) returned an unsupported key")
+	// A skipped key is not returned, and the error says why.
+	_, err = f.GetKey(context.Background(), "pq")
+	if err == nil || !strings.Contains(err.Error(), "not usable: unsupported key type") {
+		t.Errorf("GetKey(pq): %v", err)
+	}
+	// The same answer when the refresh is refused as too soon.
+	f.minFetchInterval = time.Hour
+	_, err = f.GetKey(context.Background(), "bp")
+	if err == nil || !strings.Contains(err.Error(), "not usable: unsupported key type") {
+		t.Errorf("GetKey(bp) while throttled: %v", err)
+	}
+	// An entry whose members do not decode is named by its kid too.
+	_, err = f.GetKey(context.Background(), "odd")
+	if err == nil || !strings.Contains(err.Error(), "not usable: not a JWK") {
+		t.Errorf("GetKey(odd): %v", err)
+	}
+	// A kid the key set does not carry at all is still "not there".
+	_, err = f.GetKey(context.Background(), "absent")
+	if err == nil || strings.Contains(err.Error(), "not usable") {
+		t.Errorf("GetKey(absent): %v", err)
 	}
 }
 
@@ -1607,5 +1815,410 @@ func TestFetcher_LogsSkippedKeysOncePerTenant(t *testing.T) {
 	refresh("a")
 	if len(logged) != 2 {
 		t.Errorf("logged %d times, want 2: %q", len(logged), logged)
+	}
+}
+
+// Each signature algorithm fits the keys of its own type and curve only.
+func TestAlgFitsKey(t *testing.T) {
+	ec := func(c elliptic.Curve) any {
+		k, err := ecdsa.GenerateKey(c, rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k.Public()
+	}
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]any{"P-256": ec(elliptic.P256()), "P-384": ec(elliptic.P384()), "P-521": ec(elliptic.P521()), "Ed25519": edPub, "RSA": rsaKey.Public()}
+	fits := map[string]string{
+		"ES256": "P-256", "ES384": "P-384", "ES512": "P-521", "EdDSA": "Ed25519",
+		"RS256": "RSA", "RS384": "RSA", "RS512": "RSA", "PS256": "RSA", "PS384": "RSA", "PS512": "RSA",
+		"ECDH-ES": "", "HS256": "", "none": "", "ML-DSA-44": "",
+	}
+	for alg, want := range fits {
+		for name, key := range keys {
+			if got := algFitsKey(alg, key); got != (name == want) {
+				t.Errorf("algFitsKey(%s, %s key) = %v", alg, name, got)
+			}
+		}
+	}
+}
+
+// switchableJWKS serves whichever body is set, counts requests, and can be
+// made to fail.
+type switchableJWKS struct {
+	mu       sync.Mutex
+	body     []byte
+	fail     bool
+	requests int
+}
+
+func (s *switchableJWKS) set(body []byte, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.body, s.fail = body, fail
+}
+
+func (s *switchableJWKS) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests
+}
+
+func (s *switchableJWKS) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests++
+	if s.fail {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(s.body)
+}
+
+// otherKeySet is a key set with one key under another kid.
+func otherKeySet(t *testing.T) []byte {
+	t.Helper()
+	ks := testKeySet(t)
+	ks.Keys[0].KeyID = "successor"
+	return mustJSON(t, ks)
+}
+
+// A key withdrawn from the authorization server's key set stops verifying
+// within one refresh interval, for a tenant taken from the request as for
+// the configured one. The background refresh covers the configured tenant
+// only; every other tenant's key set expires on use.
+func TestFetcher_WithdrawnKeyExpiresForEveryTenant(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	for name, tc := range map[string]struct {
+		configured string
+		ctx        context.Context
+		start      bool
+	}{
+		"tenant from the request":               {"", ContextWithTenantID(context.Background(), "shard-7"), false},
+		"tenant from the request, with Start":   {"", ContextWithTenantID(context.Background(), "shard-7"), true},
+		"another tenant than the configured":    {"shard-1", ContextWithTenantID(context.Background(), "shard-7"), true},
+		"no tenant, without background refresh": {"", context.Background(), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := &switchableJWKS{body: mustJSON(t, testKeySet(t))}
+			ts := httptest.NewServer(srv)
+			t.Cleanup(ts.Close)
+			f := NewFetcher(ts.URL, interval, nil, tc.configured)
+			f.minFetchInterval = 0
+			if tc.start {
+				f.Start(context.Background())
+				t.Cleanup(f.Stop)
+			}
+			if _, err := f.GetKey(tc.ctx, "test-kid"); err != nil {
+				t.Fatalf("the published key: %v", err)
+			}
+			// Within the interval the cached set answers without a request.
+			before := srv.count()
+			if _, err := f.GetKey(tc.ctx, "test-kid"); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.start && srv.count() != before {
+				t.Errorf("a fresh key set was fetched again (%d requests, was %d)", srv.count(), before)
+			}
+
+			// The key is withdrawn. One interval later it no longer verifies.
+			srv.set(otherKeySet(t), false)
+			time.Sleep(interval + 20*time.Millisecond)
+			if keys, err := f.GetKey(tc.ctx, "test-kid"); err == nil {
+				t.Fatalf("a withdrawn key is still returned after the refresh interval: %d key(s)", len(keys))
+			}
+			if _, err := f.GetKey(tc.ctx, "successor"); err != nil {
+				t.Errorf("the successor key: %v", err)
+			}
+		})
+	}
+}
+
+// While the authorization server cannot be reached, a stale key set stays in
+// use, as it does for the background refresh; it is replaced as soon as a
+// refresh succeeds.
+func TestFetcher_StaleKeySetServesWhileRefreshFails(t *testing.T) {
+	const interval = 30 * time.Millisecond
+	srv := &switchableJWKS{body: mustJSON(t, testKeySet(t))}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	f := NewFetcher(ts.URL, interval, nil, "")
+	f.minFetchInterval = 0
+	ctx := ContextWithTenantID(context.Background(), "shard-7")
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.set(nil, true)
+	time.Sleep(interval + 20*time.Millisecond)
+	before := srv.count()
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Errorf("the cached key while the server fails: %v", err)
+	}
+	if srv.count() == before {
+		t.Error("a stale key set was used without trying to refresh it")
+	}
+
+	// Right after a failed refresh the stale set answers without another
+	// try: the back-off that keeps a failing server from delaying lookups.
+	before = srv.count()
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil || srv.count() != before {
+		t.Errorf("within the retry interval: err %v, %d new request(s)", err, srv.count()-before)
+	}
+
+	// The server recovers; after the retry interval the set is refreshed.
+	srv.set(otherKeySet(t), false)
+	time.Sleep(interval + 20*time.Millisecond)
+	if _, err := f.GetKey(ctx, "test-kid"); err == nil {
+		t.Error("a withdrawn key is still returned after the server recovered")
+	}
+}
+
+// A server that accepts the request and then stalls does not hold a lookup
+// that has a cached key: the fetch is bounded, the lookup falls back to the
+// cached set, and lookups arriving meanwhile are not held longer either.
+func TestFetcher_StalledRefreshFallsBackToTheCachedKeys(t *testing.T) {
+	const interval, fetchTimeout = 100 * time.Millisecond, 300 * time.Millisecond
+	good := mustJSON(t, testKeySet(t))
+	var stall atomic.Bool
+	done := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stall.Load() {
+			// Send the headers, then never the body.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			select {
+			case <-done:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(good)
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { close(done) }) // runs before ts.Close
+
+	f := NewFetcher(ts.URL, interval, nil, "") // nil: http.DefaultClient, which has no timeout
+	f.minFetchInterval = 0
+	f.fetchTimeout = fetchTimeout
+	ctx := ContextWithTenantID(context.Background(), "shard-7") // no deadline
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+
+	stall.Store(true)
+	time.Sleep(interval + 20*time.Millisecond)
+
+	// Several lookups at once: one leads the refresh, the others wait for it.
+	const lookups = 5
+	errs := make(chan error, lookups)
+	start := time.Now()
+	for i := 0; i < lookups; i++ {
+		go func() {
+			_, err := f.GetKey(ctx, "test-kid")
+			errs <- err
+		}()
+	}
+	for i := 0; i < lookups; i++ {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Errorf("lookup %d: %v", i, err)
+			}
+		case <-time.After(10 * fetchTimeout):
+			t.Fatalf("lookup %d is still waiting after %v: the refresh is not bounded", i, time.Since(start))
+		}
+	}
+	if took := time.Since(start); took < fetchTimeout/2 {
+		t.Errorf("the lookups returned after %v: the stalled refresh was not attempted", took)
+	}
+
+	// The failed fetch took longer than the retry interval (the refresh
+	// interval here is shorter than the fetch timeout). The back-off counts
+	// from its end, so the next lookup answers from the cached set at once
+	// and does not start another stalled fetch.
+	start = time.Now()
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Errorf("the lookup right after the failed refresh: %v", err)
+	}
+	if took := time.Since(start); took > fetchTimeout/2 {
+		t.Errorf("the lookup right after the failed refresh took %v: it started another fetch", took)
+	}
+
+	// A kid miss against the stalled server ends with an error, in time.
+	missed := make(chan error, 1)
+	go func() {
+		_, err := f.GetKey(ContextWithTenantID(context.Background(), "shard-8"), "test-kid")
+		missed <- err
+	}()
+	select {
+	case err := <-missed:
+		if err == nil {
+			t.Error("a lookup with no cached key succeeded against a stalled server")
+		}
+	case <-time.After(10 * fetchTimeout):
+		t.Fatal("a lookup with no cached key is still waiting: the fetch is not bounded")
+	}
+}
+
+// While the refresh of a stale key set is in flight, a second lookup waits
+// for it and does not use the stale set: a withdrawn key does not verify
+// while its replacement is on the way.
+func TestFetcher_LookupWaitsForAnInFlightRefreshOfAStaleSet(t *testing.T) {
+	const interval = 30 * time.Millisecond
+	good, replacement := mustJSON(t, testKeySet(t)), otherKeySet(t)
+	var withdrawn atomic.Bool
+	arrived, release := make(chan struct{}, 4), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body := good
+		if withdrawn.Load() {
+			body = replacement
+			arrived <- struct{}{}
+			<-release // hold the replacement response open
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+	var once sync.Once
+	releaseHeld := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseHeld) // runs before ts.Close
+
+	f := NewFetcher(ts.URL, interval, nil, "")
+	f.minFetchInterval = 0
+	ctx := ContextWithTenantID(context.Background(), "shard-7")
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn.Store(true)
+	time.Sleep(interval + 20*time.Millisecond)
+
+	lookup := func() chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.GetKey(ctx, "test-kid")
+			done <- err
+		}()
+		return done
+	}
+	first := lookup()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refresh did not start")
+	}
+	// The refresh is in flight. A second lookup must not answer yet.
+	second := lookup()
+	select {
+	case err := <-second:
+		t.Fatalf("a lookup answered from the stale set during the refresh (err = %v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	releaseHeld()
+	for i, done := range []chan error{first, second} {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("lookup %d returned the withdrawn key", i+1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("lookup %d did not finish", i+1)
+		}
+	}
+}
+
+func smallRSAKey(t *testing.T) *rsa.PublicKey {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 1024) //nolint:gosec // a key the parser must refuse
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &k.PublicKey
+}
+
+// An RSA key of 2048 bits is kept; shorter and degenerate ones are left out.
+func TestParseKeySet_RSAModulus(t *testing.T) {
+	full, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"keys":[` + string(mustJSON(t, jose.JSONWebKey{Key: &full.PublicKey, KeyID: "full", Algorithm: "RS256"})) + `,` +
+		string(mustJSON(t, jose.JSONWebKey{Key: smallRSAKey(t), KeyID: "small"})) + `,` +
+		`{"kty":"RSA","kid":"zero","n":"AA","e":"AQAB"}]}`
+	ks, skipped, err := parseKeySet([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "full" {
+		t.Errorf("kept %d keys", len(ks.Keys))
+	}
+	if got := skippedKinds(skipped); got != "small: RSA modulus shorter than 2048 bits | zero: RSA modulus shorter than 2048 bits" {
+		t.Errorf("skipped %q", got)
+	}
+}
+
+// A lookup whose caller goes away during the refresh does not start the
+// tenant's retry back-off: the next lookup refreshes the stale set, and a
+// withdrawn key is refused. The fetcher's own timeout does start it (see
+// TestFetcher_StalledRefreshFallsBackToTheCachedKeys).
+func TestFetcher_CancelledCallerDoesNotStartTheBackOff(t *testing.T) {
+	const interval = 200 * time.Millisecond
+	good, replacement := mustJSON(t, testKeySet(t)), otherKeySet(t)
+	var withdrawn, slow atomic.Bool
+	arrived := make(chan struct{}, 8)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := good
+		if withdrawn.Load() {
+			body = replacement
+		}
+		if slow.Load() {
+			arrived <- struct{}{}
+			<-r.Context().Done() // answer only after the caller has gone
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	f := NewFetcher(ts.URL, interval, nil, "")
+	f.minFetchInterval = 0
+	tenant := ContextWithTenantID(context.Background(), "shard-7")
+	if _, err := f.GetKey(tenant, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn.Store(true)
+	slow.Store(true)
+	time.Sleep(interval + 20*time.Millisecond)
+
+	// Two abandoned lookups: one canceled, one past its own deadline.
+	canceled, cancel := context.WithCancel(tenant)
+	go func() {
+		<-arrived
+		cancel()
+	}()
+	_, _ = f.GetKey(canceled, "missing-kid")
+	short, cancelShort := context.WithTimeout(tenant, 30*time.Millisecond)
+	defer cancelShort()
+	_, _ = f.GetKey(short, "missing-kid")
+
+	// The endpoint answers again. The stale set is refreshed at once: the
+	// abandoned lookups started no back-off.
+	slow.Store(false)
+	if keys, err := f.GetKey(tenant, "test-kid"); err == nil {
+		t.Fatalf("a withdrawn key is returned after abandoned lookups: %d key(s)", len(keys))
+	}
+	if _, err := f.GetKey(tenant, "successor"); err != nil {
+		t.Errorf("the successor key: %v", err)
 	}
 }

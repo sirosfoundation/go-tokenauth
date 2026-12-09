@@ -66,6 +66,22 @@ make lint       # Run linter
 make coverage   # Generate coverage report
 ```
 
+## Key sets
+
+The validator keeps the keys of the authorization server's JWK Set that a token signature can be verified with, and leaves every other entry out without affecting the keys next to it (RFC 7517 section 5):
+
+- keys of a type or curve it does not support (`AKP`/ML-DSA, `OKP` Ed448, Brainpool curves), so an authorization server can publish a key of a new algorithm next to its current ones;
+- keys that do not decode;
+- keys that are not for verifying signatures (`use` other than `sig`, `key_ops` without `verify`, an `alg` that is not a signature algorithm of the key, RSA keys under 2048 bits, private and symmetric keys).
+
+Left-out keys are logged at warning level through `log/slog`, once per tenant and again when the list changes. A token whose `kid` names such a key is refused, with the reason in the error.
+
+A response that is not a JWK Set, or has no usable key, is a failed refresh: the cached keys stay in place.
+
+Key sets are cached per tenant. A cached set older than the refresh interval is refreshed before it is used, so a key the authorization server withdraws stops verifying within one interval for every tenant. While the authorization server cannot be reached, the cached set stays in use. A fetch is bounded to 10 seconds, and after a failed refresh the cached set is used without another try for one refresh interval (at most 30 seconds).
+
+Several keys may share a `kid`; each is tried (up to four). A key that declares an `alg` verifies tokens of that algorithm only.
+
 ## License
 
 BSD 2-Clause — see [LICENSE](LICENSE).

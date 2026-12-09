@@ -6,6 +6,10 @@ package jwks
 import (
 	"container/list"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +104,17 @@ func (f *Fetcher) admissionShardIndex(tenant string) int {
 // refetched more than once per defaultMinFetchInterval.
 const defaultMinFetchInterval = time.Second
 
+// defaultFetchTimeout bounds one fetch of a key set, from the request to the
+// end of the body. The HTTP client may have no timeout of its own
+// (http.DefaultClient has none), and a caller may bring no deadline; without
+// a bound a stalled response would hold a lookup, and every lookup waiting
+// for the same tenant's fetch, indefinitely.
+const defaultFetchTimeout = 10 * time.Second
+
+// maxStaleRetryInterval caps how long a stale key set is used before another
+// refresh is tried after one that failed (see GetKey).
+const maxStaleRetryInterval = 30 * time.Second
+
 // Fetcher maintains cached copies of JWKS keys from a remote endpoint,
 // partitioned per tenant.
 //
@@ -143,8 +158,10 @@ type Fetcher struct {
 	// minFetchInterval defaults to defaultMinFetchInterval; only overridden
 	// by tests to exercise throttling deterministically and quickly.
 	minFetchInterval time.Duration
-	lastFetch        time.Time
-	cancel           context.CancelFunc
+	// fetchTimeout bounds one fetch (see defaultFetchTimeout).
+	fetchTimeout time.Duration
+	lastFetch    time.Time
+	cancel       context.CancelFunc
 
 	// configuredTenantID is a static, operator-configured tenant identifier
 	// supplied once at construction time (from validator.Config.TenantID).
@@ -245,6 +262,7 @@ func NewFetcher(url string, refreshInterval time.Duration, client *http.Client, 
 		lruElems:           make(map[string]*list.Element),
 		cacheCapacity:      maxCachedTenants,
 		minFetchInterval:   defaultMinFetchInterval,
+		fetchTimeout:       defaultFetchTimeout,
 		configuredTenantID: configuredTenantID,
 		admissionShards:    make([]admissionShard, admissionShardCount),
 		// Per-shard limit: dividing the effective total
@@ -299,10 +317,21 @@ type tenantLRUEntry struct {
 	lastAttempt time.Time
 	incarnation uint64
 	committed   uint64
+	// committedAt is when this tenant's key set was last fetched. A key set
+	// older than the refresh interval is refreshed before it is used (see
+	// GetKey): the background refresh covers the configured tenant only.
+	committedAt time.Time
+	// failedAt is when a fetch for this tenant last ended in failure. A
+	// stale set is not refreshed again until the retry interval has passed
+	// since then (see refreshDueLocked).
+	failedAt time.Time
 	// skipped describes the keys the last committed fetch for this tenant
 	// left out (see parseKeySet), so that an unchanged set is logged once.
 	// It lives and is evicted with the tenant's cache slot.
 	skipped string
+	// skippedKids gives, for each left-out key that has a kid, why it was
+	// left out: a lookup of that kid says so instead of "not found".
+	skippedKids map[string]string
 }
 
 // fetchAttempt identifies one admitted fetch attempt for commitFetchResultLocked.
@@ -470,6 +499,7 @@ func (f *Fetcher) commitFetchResultLocked(tenant string, attempt fetchAttempt, k
 		return commitDiscardedSuperseded // a newer attempt already committed for this incarnation
 	}
 	entry.committed = attempt.seq
+	entry.committedAt = time.Now()
 	el.Value = entry
 	f.keySets[tenant] = ks
 	f.lastFetch = time.Now()
@@ -559,33 +589,54 @@ func (f *Fetcher) GetKey(ctx context.Context, kid string) ([]jose.JSONWebKey, er
 
 	f.mu.RLock()
 	ks := f.keySets[tenant]
+	stale := f.refreshDueLocked(tenant)
 	f.mu.RUnlock()
 
-	if ks != nil {
+	// A key set no older than the refresh interval is used as it is. An
+	// older one is refreshed first, so that a key the authorization server
+	// has withdrawn stops verifying within one interval for every tenant,
+	// not only for the configured tenant the background refresh covers.
+	if ks != nil && !stale {
 		keys := ks.Key(kid)
 		if len(keys) > 0 {
 			return keys, nil
 		}
 	}
 
-	// kid not found in this tenant's cache — try a refresh in case of key
-	// rotation. fetch resolves the same tenant from ctx, so this refreshes
-	// (and re-checks) the same cache slot, never a different tenant's.
-	if err := f.fetch(ctx); err != nil {
-		return nil, fmt.Errorf("jwks: failed to refresh keys: %w", err)
-	}
+	// The key set is stale, or the kid is not in it (a key rotation, say):
+	// refresh. fetch resolves the same tenant from ctx, so this refreshes
+	// (and re-checks) the same cache slot, never a different tenant's. When
+	// the refresh fails the cached set stays in use, as it does for the
+	// background refresh: an unreachable authorization server does not
+	// take its relying parties down. The fetch is bounded (fetchTimeout),
+	// and after a failed one the stale set is used without another try for
+	// a while (see refreshDueLocked), so a stalled server delays a lookup
+	// that has a cached key at most once per retry interval.
+	fetchErr := f.fetch(ctx)
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	ks = f.keySets[tenant]
+	if ks != nil {
+		// A usable key comes first: a kid may name both a usable key and
+		// one that was left out.
+		if keys := ks.Key(kid); len(keys) > 0 {
+			return keys, nil
+		}
+	}
+	// A key the tenant's key set carries but this library cannot use is
+	// reported as such, also when the refresh was refused as too soon: the
+	// key set is known, and the reason is what an operator needs.
+	if reason := f.skippedReasonLocked(tenant, kid); reason != "" {
+		return nil, fmt.Errorf("jwks: key %q is in the key set but not usable: %s", kid, reason)
+	}
+	if fetchErr != nil {
+		return nil, fmt.Errorf("jwks: failed to refresh keys: %w", fetchErr)
+	}
 	if ks == nil {
 		return nil, fmt.Errorf("jwks: no keys available")
 	}
-	keys := ks.Key(kid)
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("jwks: key %q not found", kid)
-	}
-	return keys, nil
+	return nil, fmt.Errorf("jwks: key %q not found", kid)
 }
 
 // fetch retrieves the JWKS from the remote endpoint for ctx's effective
@@ -696,6 +747,29 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 		return false, fmt.Errorf("jwks: refusing to fetch for tenant %q (rate-limited or attempted too soon)", tenant)
 	}
 
+	callerCtx := ctx
+	ctx, cancel := context.WithTimeout(ctx, f.fetchTimeout)
+	defer cancel()
+	// A fetch that was admitted and then failed is noted when it ends,
+	// however long it took: the back-off counts from here. A fetch that
+	// ended because its caller went away (canceled, or past the caller's
+	// own deadline) says nothing about the endpoint and is not noted:
+	// otherwise callers could keep a tenant's stale set in use by
+	// abandoning requests. The fetcher's own timeout does count.
+	defer func() {
+		if err != nil && callerCtx.Err() == nil {
+			f.mu.Lock()
+			if el, ok := f.lruElems[tenant]; ok {
+				entry, _ := el.Value.(tenantLRUEntry)
+				if entry.incarnation == attempt.incarnation {
+					entry.failedAt = time.Now()
+					el.Value = entry
+				}
+			}
+			f.mu.Unlock()
+		}
+	}()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
 	if err != nil {
 		return false, fmt.Errorf("jwks: failed to create request: %w", err)
@@ -731,8 +805,8 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 	result := f.commitFetchResultLocked(tenant, attempt, ks)
 	// Log a tenant's set of skipped keys when it changes, not on every
 	// refresh: each tenant may be served another key set.
-	report := strings.Join(skipped, "; ")
-	changed := result == commitOK && f.noteSkippedLocked(tenant, report)
+	report := skippedReport(skipped)
+	changed := result == commitOK && f.noteSkippedLocked(tenant, report, skipped)
 	f.mu.Unlock()
 	if changed && report != "" {
 		logSkippedKeys(f.url, tenant, report)
@@ -741,41 +815,245 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 	return result != commitDiscardedEvicted, nil
 }
 
-// parseKeySet decodes a JWK Set key by key. A key of a type or curve this
-// library does not support (for example kty AKP, OKP with crv Ed448, or EC
-// with a Brainpool curve) is left out and described in skipped; the other
-// keys remain usable. RFC 7517 section 5 asks for this, and it lets an
-// authorization server publish a key of a new algorithm next to its current
-// ones. A key of a supported type that does not decode fails the whole set.
-func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []string, err error) {
-	var raw struct {
-		Keys []json.RawMessage `json:"keys"`
+// logSkippedKeys reports the keys a fetch left out. A variable so that tests
+// can observe it.
+var logSkippedKeys = func(url, tenant, report string) {
+	slog.Warn("jwks: skipped keys of an unsupported type", "url", url, "tenant", tenant, "keys", report)
+}
+
+// noteSkippedLocked records the tenant's current set of skipped keys and
+// reports whether it differs from the previous one. Caller must hold f.mu
+// (write lock), and the tenant's slot must exist.
+func (f *Fetcher) noteSkippedLocked(tenant, report string, skipped []skippedKey) bool {
+	el, ok := f.lruElems[tenant]
+	if !ok {
+		return false
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, nil, err
-	}
-	ks = &jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, 0, len(raw.Keys))}
-	for i, entry := range raw.Keys {
-		var key jose.JSONWebKey
-		keyErr := json.Unmarshal(entry, &key)
-		if keyErr == nil {
-			ks.Keys = append(ks.Keys, key)
+	entry, _ := el.Value.(tenantLRUEntry)
+	changed := entry.skipped != report
+	entry.skipped = report
+	entry.skippedKids = nil
+	for _, s := range skipped {
+		if s.kid == "" {
 			continue
 		}
+		if entry.skippedKids == nil {
+			entry.skippedKids = make(map[string]string)
+		}
+		if _, dup := entry.skippedKids[s.kid]; !dup {
+			entry.skippedKids[s.kid] = s.reason
+		}
+	}
+	el.Value = entry
+	return changed
+}
+
+// refreshDueLocked reports whether the tenant's cached key set must be
+// refreshed before it is used: it is older than the refresh interval, and
+// no fetch for it has failed too recently. The second condition is a
+// back-off: after a failed fetch the stale set is used until the retry
+// interval (the refresh interval, at most maxStaleRetryInterval) has passed
+// since the failure, counted from when the fetch ended. A fetch in flight is
+// not a failed one. Caller must hold f.mu.
+func (f *Fetcher) refreshDueLocked(tenant string) bool {
+	el, ok := f.lruElems[tenant]
+	if !ok {
+		return false
+	}
+	entry, _ := el.Value.(tenantLRUEntry)
+	if entry.committedAt.IsZero() || time.Since(entry.committedAt) <= f.refresh {
+		return false
+	}
+	// While a fetch for this tenant is in flight the outcome is not known
+	// yet: the lookup waits for it (fetch joins it) and does not use the
+	// stale set. The back-off below is for after a fetch has failed.
+	if _, inFlight := f.inFlightFetches[tenant]; inFlight {
+		return true
+	}
+	retry := f.refresh
+	if retry > maxStaleRetryInterval {
+		retry = maxStaleRetryInterval
+	}
+	failedSinceCommit := entry.failedAt.After(entry.committedAt)
+	return !failedSinceCommit || time.Since(entry.failedAt) > retry
+}
+
+// skippedReasonLocked returns why the tenant's latest key set left out the
+// key with this kid, or "". Caller must hold f.mu.
+func (f *Fetcher) skippedReasonLocked(tenant, kid string) string {
+	el, ok := f.lruElems[tenant]
+	if !ok {
+		return ""
+	}
+	entry, _ := el.Value.(tenantLRUEntry)
+	return entry.skippedKids[kid]
+}
+
+// skippedKey is a JWK Set entry that parseKeySet left out.
+type skippedKey struct {
+	kid    string
+	kty    string
+	crv    string
+	reason string
+}
+
+// skippedReport is the log form of a list of skipped keys.
+func skippedReport(skipped []skippedKey) string {
+	parts := make([]string, len(skipped))
+	for i, s := range skipped {
+		parts[i] = fmt.Sprintf("kid=%q kty=%q crv=%q: %s", s.kid, s.kty, s.crv, s.reason)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// maxSkipReason bounds the text kept from a decoding error.
+const maxSkipReason = 120
+
+// parseKeySet decodes a JWK Set entry by entry and keeps the keys a token
+// signature can be verified with. Every other entry is left out and
+// described in skipped, and does not affect the keys next to it (RFC 7517
+// section 5):
+//
+//   - a key of a type or curve this library does not support (kty AKP, OKP
+//     with crv Ed448, EC on a Brainpool curve, an unknown kty), which lets an
+//     authorization server publish a key of a new algorithm next to its
+//     current ones;
+//   - a key that does not decode, or an entry that is not a key;
+//   - a key that is not for verifying signatures: "use" other than "sig",
+//     "key_ops" without "verify", a private key, a symmetric key.
+//
+// Leaving a key out never lets a token verify that otherwise would not; a
+// token signed with that key is refused.
+//
+// The document itself must be a JWK Set with at least one usable key. One
+// that is not ("keys" missing or not an array, or no usable key in it) is an
+// error, so that a broken or empty response does not replace a cached set.
+func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err error) {
+	// go-jose's decoder throughout: it matches member names exactly and
+	// refuses duplicates, so "keys" is the member of that name and no other.
+	var raw struct {
+		Keys *[]josejson.RawMessage `json:"keys"`
+	}
+	if err := josejson.Unmarshal(body, &raw); err != nil {
+		return nil, nil, err
+	}
+	if raw.Keys == nil {
+		return nil, nil, errors.New(`not a JWK Set: no "keys" array`)
+	}
+	ks = &jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, 0, len(*raw.Keys))}
+	for _, entry := range *raw.Keys {
+		// Read the members with go-jose's own decoder, which matches member
+		// names exactly and refuses duplicates: what is said about a key
+		// must come from the members go-jose reads.
 		var head struct {
-			Kty string `json:"kty"`
-			Crv string `json:"crv"`
-			Kid string `json:"kid"`
+			Kty    string              `json:"kty"`
+			Crv    string              `json:"crv"`
+			Kid    string              `json:"kid"`
+			Use    string              `json:"use"`
+			Alg    string              `json:"alg"`
+			KeyOps josejson.RawMessage `json:"key_ops"`
 		}
-		// Read kty and crv with go-jose's own decoder, which matches member
-		// names exactly and refuses duplicates: the classification must
-		// read the same members go-jose read when it failed.
-		if josejson.Unmarshal(entry, &head) != nil || !unsupportedKey(head.Kty, head.Crv, keyErr) {
-			return nil, nil, fmt.Errorf("key %d: %w", i, keyErr)
+		if josejson.Unmarshal(entry, &head) != nil {
+			// Keep the kid where it can be read on its own, so that the
+			// entry can be named: the same decoder refuses an entry that
+			// states it twice.
+			var id struct {
+				Kid string `json:"kid"`
+			}
+			if josejson.Unmarshal(entry, &id) != nil {
+				id.Kid = ""
+			}
+			skipped = append(skipped, skippedKey{kid: id.Kid, reason: "not a JWK"})
+			continue
 		}
-		skipped = append(skipped, fmt.Sprintf("kid=%q kty=%q crv=%q", head.Kid, head.Kty, head.Crv))
+		skip := func(reason string) {
+			skipped = append(skipped, skippedKey{kid: head.Kid, kty: head.Kty, crv: head.Crv, reason: reason})
+		}
+		var key jose.JSONWebKey
+		if keyErr := json.Unmarshal(entry, &key); keyErr != nil {
+			if unsupportedKey(head.Kty, head.Crv, keyErr) {
+				skip("unsupported key type")
+				continue
+			}
+			reason := keyErr.Error()
+			if len(reason) > maxSkipReason {
+				reason = reason[:maxSkipReason]
+			}
+			skip("malformed: " + reason)
+			continue
+		}
+		switch {
+		case !key.IsPublic():
+			skip("not a public key")
+		case weakRSAKey(key.Key):
+			skip(fmt.Sprintf("RSA modulus shorter than %d bits", minRSABits))
+		case head.Use != "" && head.Use != "sig":
+			skip(fmt.Sprintf("use is %q, not \"sig\"", head.Use))
+		case head.Alg != "" && !algFitsKey(head.Alg, key.Key):
+			skip(fmt.Sprintf("alg %q is not a signature algorithm of this key", head.Alg))
+		case head.KeyOps != nil && !keyOpsAllowVerify(head.KeyOps):
+			skip(`key_ops is not a list that includes "verify"`)
+		default:
+			ks.Keys = append(ks.Keys, key)
+		}
+	}
+	if len(ks.Keys) == 0 {
+		if len(skipped) == 0 {
+			return nil, nil, errors.New("the JWK Set is empty")
+		}
+		return nil, nil, fmt.Errorf("the JWK Set has no usable key (%s)", skippedReport(skipped))
 	}
 	return ks, skipped, nil
+}
+
+// minRSABits is the smallest RSA modulus a signature is verified with (RFC
+// 7518 section 3.3). It also refuses degenerate moduli, which go-jose reads.
+const minRSABits = 2048
+
+func weakRSAKey(key any) bool {
+	k, ok := key.(*rsa.PublicKey)
+	return ok && (k.N == nil || k.N.BitLen() < minRSABits)
+}
+
+// algFitsKey reports whether alg is a signature algorithm that a key of
+// this type and curve verifies. A key that declares another "alg" (a key
+// agreement algorithm, or a signature algorithm of another key type) verifies
+// no token.
+func algFitsKey(alg string, key any) bool {
+	switch k := key.(type) {
+	case *ecdsa.PublicKey:
+		switch alg {
+		case "ES256":
+			return k.Curve == elliptic.P256()
+		case "ES384":
+			return k.Curve == elliptic.P384()
+		case "ES512":
+			return k.Curve == elliptic.P521()
+		}
+	case ed25519.PublicKey:
+		return alg == "EdDSA"
+	case *rsa.PublicKey:
+		switch alg {
+		case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
+			return true
+		}
+	}
+	return false
+}
+
+// keyOpsAllowVerify reports whether a "key_ops" member that is present is a
+// list of strings that includes "verify". A null or any other value is not.
+func keyOpsAllowVerify(raw josejson.RawMessage) bool {
+	var ops []string
+	if josejson.Unmarshal(raw, &ops) != nil || ops == nil {
+		return false
+	}
+	for _, op := range ops {
+		if op == "verify" {
+			return true
+		}
+	}
+	return false
 }
 
 // unsupportedKey reports whether err, from decoding a JWK with the given kty
@@ -798,27 +1076,4 @@ func unsupportedKey(kty, crv string, err error) bool {
 		return false
 	}
 	return errors.Is(err, jose.ErrUnsupportedKeyType)
-}
-
-// logSkippedKeys reports the keys a fetch left out. A variable so that tests
-// can observe it.
-var logSkippedKeys = func(url, tenant, report string) {
-	slog.Warn("jwks: skipped keys of an unsupported type", "url", url, "tenant", tenant, "keys", report)
-}
-
-// noteSkippedLocked records report as the tenant's current set of skipped
-// keys and reports whether it differs from the previous one. Caller must
-// hold f.mu (write lock), and the tenant's slot must exist.
-func (f *Fetcher) noteSkippedLocked(tenant, report string) bool {
-	el, ok := f.lruElems[tenant]
-	if !ok {
-		return false
-	}
-	entry, _ := el.Value.(tenantLRUEntry)
-	if entry.skipped == report {
-		return false
-	}
-	entry.skipped = report
-	el.Value = entry
-	return true
 }
