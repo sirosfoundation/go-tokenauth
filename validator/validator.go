@@ -179,10 +179,8 @@ func (v *Validator) validateAsymmetric(ctx context.Context, rawToken string) (*c
 		return nil, fmt.Errorf("tokenauth: key lookup failed: %w", err)
 	}
 
-	// Build a JWKS for verification.
-	ks := gojose.JSONWebKeySet{Keys: keys}
 	var ac claims.AccessTokenClaims
-	if err := tok.Claims(ks, &ac); err != nil {
+	if err := verifyWithKeys(tok, keys, &ac); err != nil {
 		return nil, fmt.Errorf("tokenauth: signature verification failed: %w", err)
 	}
 
@@ -216,6 +214,38 @@ func (v *Validator) validateAsymmetric(ctx context.Context, rawToken string) (*c
 		Mode:     claims.ModeSession,
 		Audience: []string(ac.Audience),
 	}, nil
+}
+
+// maxKeysPerKid bounds how many keys published under one kid are tried for a
+// token. Two share a kid while a key is replaced; more is not a rollover.
+const maxKeysPerKid = 4
+
+// verifyWithKeys verifies tok with the keys published under its kid and
+// decodes its claims into dest. A key set may carry more than one key under a
+// kid, for example the current key and its successor of another algorithm
+// while an authorization server changes algorithm; each is tried, where
+// go-jose given the set would use the first only. A key that declares an
+// "alg" verifies tokens of that algorithm only (RFC 7517 section 4.4).
+func verifyWithKeys(tok *jwt.JSONWebToken, keys []gojose.JSONWebKey, dest *claims.AccessTokenClaims) error {
+	alg := tok.Headers[0].Algorithm
+	err := fmt.Errorf("no key for algorithm %q under this kid", alg)
+	tried := 0
+	for i := range keys {
+		key := &keys[i]
+		if key.Algorithm != "" && key.Algorithm != alg {
+			continue
+		}
+		if tried == maxKeysPerKid {
+			break
+		}
+		tried++
+		var ac claims.AccessTokenClaims
+		if err = tok.Claims(key.Key, &ac); err == nil {
+			*dest = ac
+			return nil
+		}
+	}
+	return err
 }
 
 // LegacyTokenClaims are the claims in a legacy all-in-one HMAC token.

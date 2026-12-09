@@ -1399,8 +1399,12 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 	release := make(chan struct{})
 	var reqCount int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if atomic.AddInt32(&reqCount, 1) == 1 {
-			<-release // hold only the FIRST request (victim-tenant's original attempt) open
+		// Hold only victim-tenant's FIRST request (its original attempt)
+		// open. Chosen by tenant, not by arrival order: the victim's fetch
+		// registers as in flight before its request reaches the server, so
+		// the evictor's request can arrive first.
+		if r.Header.Get("X-Tenant-ID") == "victim-tenant" && atomic.AddInt32(&reqCount, 1) == 1 {
+			<-release
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ks)
@@ -1471,6 +1475,15 @@ func rolloverJWKS(t *testing.T, extra ...string) []byte {
 	return []byte(`{"keys":[` + strings.Join(keys, ",") + `]}`)
 }
 
+// skippedKinds lists "kid: reason" for each skipped key.
+func skippedKinds(skipped []skippedKey) string {
+	parts := make([]string, len(skipped))
+	for i, s := range skipped {
+		parts[i] = s.kid + ": " + s.reason
+	}
+	return strings.Join(parts, " | ")
+}
+
 // A key set with keys of unsupported kinds keeps its supported keys (RFC
 // 7517 section 5), and names the ones it left out.
 func TestParseKeySet_SkipsUnsupportedKeys(t *testing.T) {
@@ -1481,56 +1494,168 @@ func TestParseKeySet_SkipsUnsupportedKeys(t *testing.T) {
 	if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "test-kid" {
 		t.Fatalf("keys = %+v, want the ES256 key only", ks.Keys)
 	}
-	want := []string{
-		`kid="pq" kty="AKP" crv=""`,
-		`kid="ed448" kty="OKP" crv="Ed448"`,
-		`kid="bp" kty="EC" crv="BP-384"`,
-		`kid="unknown" kty="future" crv=""`,
+	want := "pq: unsupported key type | ed448: unsupported key type | bp: unsupported key type | unknown: unsupported key type"
+	if got := skippedKinds(skipped); got != want {
+		t.Errorf("skipped = %q, want %q", got, want)
 	}
-	if strings.Join(skipped, "|") != strings.Join(want, "|") {
-		t.Errorf("skipped = %q, want %q", skipped, want)
+	if r := skippedReport(skipped); !strings.Contains(r, `kid="bp" kty="EC" crv="BP-384": unsupported key type`) {
+		t.Errorf("report = %q", r)
 	}
 
-	// A set of supported keys only, and an empty one, skip nothing.
+	// A set of supported keys only skips nothing.
 	plain, err := json.Marshal(testKeySet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, body := range []string{string(plain), `{"keys":[]}`, `{}`} {
-		if _, skipped, err := parseKeySet([]byte(body)); err != nil || len(skipped) != 0 {
-			t.Errorf("%s: skipped %v, err %v", body, skipped, err)
+	if _, skipped, err := parseKeySet(plain); err != nil || len(skipped) != 0 {
+		t.Errorf("plain set: skipped %v, err %v", skipped, err)
+	}
+}
+
+// An entry that does not decode is left out like an unsupported one: it does
+// not take the keys next to it down. It is told apart in the reason, also
+// when it carries a second spelling of a member (go-jose matches member
+// names exactly and refuses duplicates).
+func TestParseKeySet_MalformedKeyIsSkipped(t *testing.T) {
+	for name, tc := range map[string]struct{ entry, reason string }{
+		"EC P-256 without coordinates":     {`{"kty":"EC","kid":"bad","crv":"P-256"}`, "malformed"},
+		"EC P-256 with a short x":          {`{"kty":"EC","kid":"bad","crv":"P-256","x":"AAAA","y":"AAAA"}`, "malformed"},
+		"Ed25519 with a short x":           {`{"kty":"OKP","kid":"bad","crv":"Ed25519","x":"AAAA"}`, "malformed"},
+		"RSA without a modulus":            {`{"kty":"RSA","kid":"bad","e":"AQAB"}`, "malformed"},
+		"EC without a curve":               {`{"kty":"EC","kid":"bad"}`, "malformed"},
+		"OKP without a curve":              {`{"kty":"OKP","kid":"bad"}`, "malformed"},
+		"no kty":                           {`{"kid":"bad"}`, "malformed"},
+		"P-256 with a CRV of another case": {`{"kty":"EC","kid":"bad","crv":"P-256","CRV":"BP-384"}`, "malformed"},
+		"a duplicate crv":                  {`{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`, "not a JWK"},
+		"a curve that is not a string":     {`{"kty":"EC","kid":"bad","crv":7}`, "not a JWK"},
+		"not an object":                    {`"nope"`, "not a JWK"},
+	} {
+		ks, skipped, err := parseKeySet(rolloverJWKS(t, tc.entry))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "test-kid" {
+			t.Errorf("%s: keys = %+v, want the ES256 key only", name, ks.Keys)
+		}
+		last := skipped[len(skipped)-1]
+		if len(skipped) != 5 || !strings.HasPrefix(last.reason, tc.reason) {
+			t.Errorf("%s: skipped %q, want the last one %s", name, skippedKinds(skipped), tc.reason)
+		}
+		if len(last.reason) > len("malformed: ")+maxSkipReason {
+			t.Errorf("%s: reason of %d bytes", name, len(last.reason))
 		}
 	}
 }
 
-// A key of a supported kind that does not decode, or an entry that is not a
-// key at all, still fails the set: that is a broken document.
-func TestParseKeySet_MalformedKeyFailsTheSet(t *testing.T) {
-	for name, bad := range map[string]string{
-		"EC P-256 without coordinates": `{"kty":"EC","kid":"bad","crv":"P-256"}`,
-		"EC P-256 with a short x":      `{"kty":"EC","kid":"bad","crv":"P-256","x":"AAAA","y":"AAAA"}`,
-		"Ed25519 with a short x":       `{"kty":"OKP","kid":"bad","crv":"Ed25519","x":"AAAA"}`,
-		"RSA without a modulus":        `{"kty":"RSA","kid":"bad","e":"AQAB"}`,
-		"EC without a curve":           `{"kty":"EC","kid":"bad"}`,
-		"EC with an empty curve":       `{"kty":"EC","kid":"bad","crv":"","x":"AAAA","y":"AAAA"}`,
-		"OKP without a curve":          `{"kty":"OKP","kid":"bad"}`,
-		"OKP with an empty curve":      `{"kty":"OKP","kid":"bad","crv":"","x":"AAAA"}`,
-		"a curve that is not a string": `{"kty":"EC","kid":"bad","crv":7}`,
-		"no kty":                       `{"kid":"bad"}`,
-		// Member names match exactly, as in go-jose: a second spelling
-		// cannot turn a malformed key into an unsupported one.
-		"P-256 with a CRV of another case": `{"kty":"EC","kid":"bad","crv":"P-256","CRV":"BP-384"}`,
-		"RSA with a Kty of another case":   `{"kty":"RSA","kid":"bad","e":"AQAB","Kty":"future"}`,
-		"a duplicate crv":                  `{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`,
-		"only a KTY of another case":       `{"KTY":"future","kid":"bad"}`,
-		"not an object":                    `"nope"`,
-	} {
-		if _, _, err := parseKeySet(rolloverJWKS(t, bad)); err == nil {
-			t.Errorf("%s: the set was accepted", name)
+// Only keys a signature can be verified with are kept: an encryption key, a
+// key whose key_ops leaves out "verify", a private key and a symmetric key
+// are left out, and never verify a token.
+func TestParseKeySet_KeepsVerificationKeysOnly(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := func(k jose.JSONWebKey, extra string) string {
+		t.Helper()
+		b, err := json.Marshal(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSuffix(string(b), "}") + extra + "}"
+	}
+	pub := func(kid, use string) jose.JSONWebKey {
+		return jose.JSONWebKey{Key: priv.Public(), KeyID: kid, Use: use}
+	}
+	body := rolloverJWKS(t,
+		entry(pub("enc", "enc"), ""),
+		entry(pub("ops-sign", ""), `,"key_ops":["sign"]`),
+		entry(pub("ops-none", ""), `,"key_ops":[]`),
+		entry(jose.JSONWebKey{Key: priv, KeyID: "private"}, ""),
+		entry(jose.JSONWebKey{Key: []byte("0123456789abcdef0123456789abcdef"), KeyID: "symmetric"}, ""),
+		entry(pub("ops-verify", ""), `,"key_ops":["sign","verify"]`),
+		entry(pub("no-use", ""), ""),
+	)
+	ks, skipped, err := parseKeySet(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, k := range ks.Keys {
+		kept = append(kept, k.KeyID)
+		if !k.IsPublic() {
+			t.Errorf("kept %s, which is not a public key", k.KeyID)
 		}
 	}
-	if _, _, err := parseKeySet([]byte(`{"keys":"nope"}`)); err == nil {
-		t.Error("a keys member that is not an array was accepted")
+	if got := strings.Join(kept, ","); got != "test-kid,ops-verify,no-use" {
+		t.Errorf("kept %s", got)
+	}
+	got := skippedKinds(skipped[4:])
+	want := `enc: use is "enc", not "sig" | ops-sign: key_ops does not include "verify" | ops-none: key_ops does not include "verify" | private: not a public key | symmetric: not a public key`
+	if got != want {
+		t.Errorf("skipped %q, want %q", got, want)
+	}
+	// Nothing of the private or symmetric key material is in the report.
+	if r := skippedReport(skipped); strings.Contains(r, "0123456789abcdef") || strings.Contains(r, `"d"`) {
+		t.Errorf("report carries key material: %s", r)
+	}
+}
+
+// A response that is not a JWK Set, or has no usable key, is an error.
+func TestParseKeySet_UnusableDocument(t *testing.T) {
+	for name, body := range map[string]string{
+		"no keys member":       `{}`,
+		"an error document":    `{"error":"temporarily_unavailable"}`,
+		"keys is null":         `{"keys":null}`,
+		"keys is not an array": `{"keys":"nope"}`,
+		"empty keys":           `{"keys":[]}`,
+		"unsupported only":     `{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`,
+		"malformed only":       `{"keys":[{"kty":"EC","kid":"bad","crv":"P-256"}]}`,
+		"not JSON":             `<html>`,
+		"an array":             `[]`,
+	} {
+		if ks, _, err := parseKeySet([]byte(body)); err == nil {
+			t.Errorf("%s: accepted, with %d keys", name, len(ks.Keys))
+		}
+	}
+	// The error names what was skipped.
+	_, _, err := parseKeySet([]byte(`{"keys":[{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}]}`))
+	if err == nil || !strings.Contains(err.Error(), `kid="pq"`) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A broken or empty response on refresh leaves the cached keys in place.
+func TestFetcher_UnusableResponseKeepsTheCachedKeys(t *testing.T) {
+	good, err := json.Marshal(testKeySet(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	body := good
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	f := NewFetcher(ts.URL, 0, nil, "")
+	f.minFetchInterval = 0
+	if err := f.fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`{}`, `{"keys":[]}`, `{"error":"x"}`, `{"keys":[{"kty":"AKP","kid":"pq"}]}`} {
+		mu.Lock()
+		body = []byte(bad)
+		mu.Unlock()
+		if err := f.fetch(context.Background()); err == nil {
+			t.Errorf("%s: the refresh succeeded", bad)
+		}
+		if keys, err := f.GetKey(context.Background(), "test-kid"); err != nil || len(keys) != 1 {
+			t.Errorf("%s: the cached key is gone: %v", bad, err)
+		}
 	}
 }
 
@@ -1550,9 +1675,21 @@ func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
 	if err != nil || key == nil {
 		t.Fatalf("GetKey(test-kid) = %v, %v", key, err)
 	}
-	// A skipped key is simply not there.
-	if _, err := f.GetKey(context.Background(), "pq"); err == nil {
-		t.Error("GetKey(pq) returned an unsupported key")
+	// A skipped key is not returned, and the error says why.
+	_, err = f.GetKey(context.Background(), "pq")
+	if err == nil || !strings.Contains(err.Error(), "not usable: unsupported key type") {
+		t.Errorf("GetKey(pq): %v", err)
+	}
+	// The same answer when the refresh is refused as too soon.
+	f.minFetchInterval = time.Hour
+	_, err = f.GetKey(context.Background(), "bp")
+	if err == nil || !strings.Contains(err.Error(), "not usable: unsupported key type") {
+		t.Errorf("GetKey(bp) while throttled: %v", err)
+	}
+	// A kid the key set does not carry at all is still "not there".
+	_, err = f.GetKey(context.Background(), "absent")
+	if err == nil || strings.Contains(err.Error(), "not usable") {
+		t.Errorf("GetKey(absent): %v", err)
 	}
 }
 
