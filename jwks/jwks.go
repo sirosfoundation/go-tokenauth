@@ -303,6 +303,10 @@ type tenantLRUEntry struct {
 	lastAttempt time.Time
 	incarnation uint64
 	committed   uint64
+	// committedAt is when this tenant's key set was last fetched. A key set
+	// older than the refresh interval is refreshed before it is used (see
+	// GetKey): the background refresh covers the configured tenant only.
+	committedAt time.Time
 	// skipped describes the keys the last committed fetch for this tenant
 	// left out (see parseKeySet), so that an unchanged set is logged once.
 	// It lives and is evicted with the tenant's cache slot.
@@ -477,6 +481,7 @@ func (f *Fetcher) commitFetchResultLocked(tenant string, attempt fetchAttempt, k
 		return commitDiscardedSuperseded // a newer attempt already committed for this incarnation
 	}
 	entry.committed = attempt.seq
+	entry.committedAt = time.Now()
 	el.Value = entry
 	f.keySets[tenant] = ks
 	f.lastFetch = time.Now()
@@ -566,24 +571,32 @@ func (f *Fetcher) GetKey(ctx context.Context, kid string) ([]jose.JSONWebKey, er
 
 	f.mu.RLock()
 	ks := f.keySets[tenant]
+	stale := f.staleLocked(tenant)
 	f.mu.RUnlock()
 
-	if ks != nil {
+	// A key set no older than the refresh interval is used as it is. An
+	// older one is refreshed first, so that a key the authorization server
+	// has withdrawn stops verifying within one interval for every tenant,
+	// not only for the configured tenant the background refresh covers.
+	if ks != nil && !stale {
 		keys := ks.Key(kid)
 		if len(keys) > 0 {
 			return keys, nil
 		}
 	}
 
-	// kid not found in this tenant's cache — try a refresh in case of key
-	// rotation. fetch resolves the same tenant from ctx, so this refreshes
-	// (and re-checks) the same cache slot, never a different tenant's.
+	// The key set is stale, or the kid is not in it (a key rotation, say):
+	// refresh. fetch resolves the same tenant from ctx, so this refreshes
+	// (and re-checks) the same cache slot, never a different tenant's. When
+	// the refresh fails the cached set stays in use, as it does for the
+	// background refresh: an unreachable authorization server does not
+	// take its relying parties down.
 	fetchErr := f.fetch(ctx)
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	ks = f.keySets[tenant]
-	if fetchErr == nil && ks != nil {
+	if ks != nil {
 		// A usable key comes first: a kid may name both a usable key and
 		// one that was left out.
 		if keys := ks.Key(kid); len(keys) > 0 {
@@ -789,6 +802,17 @@ func (f *Fetcher) noteSkippedLocked(tenant, report string, skipped []skippedKey)
 	}
 	el.Value = entry
 	return changed
+}
+
+// staleLocked reports whether the tenant's cached key set is older than the
+// refresh interval. Caller must hold f.mu.
+func (f *Fetcher) staleLocked(tenant string) bool {
+	el, ok := f.lruElems[tenant]
+	if !ok {
+		return false
+	}
+	entry, _ := el.Value.(tenantLRUEntry)
+	return !entry.committedAt.IsZero() && time.Since(entry.committedAt) > f.refresh
 }
 
 // skippedReasonLocked returns why the tenant's latest key set left out the

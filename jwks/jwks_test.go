@@ -1846,3 +1846,126 @@ func TestAlgFitsKey(t *testing.T) {
 		}
 	}
 }
+
+// switchableJWKS serves whichever body is set, counts requests, and can be
+// made to fail.
+type switchableJWKS struct {
+	mu       sync.Mutex
+	body     []byte
+	fail     bool
+	requests int
+}
+
+func (s *switchableJWKS) set(body []byte, fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.body, s.fail = body, fail
+}
+
+func (s *switchableJWKS) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests
+}
+
+func (s *switchableJWKS) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests++
+	if s.fail {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(s.body)
+}
+
+// otherKeySet is a key set with one key under another kid.
+func otherKeySet(t *testing.T) []byte {
+	t.Helper()
+	ks := testKeySet(t)
+	ks.Keys[0].KeyID = "successor"
+	return mustJSON(t, ks)
+}
+
+// A key withdrawn from the authorization server's key set stops verifying
+// within one refresh interval, for a tenant taken from the request as for
+// the configured one. The background refresh covers the configured tenant
+// only; every other tenant's key set expires on use.
+func TestFetcher_WithdrawnKeyExpiresForEveryTenant(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	for name, tc := range map[string]struct {
+		configured string
+		ctx        context.Context
+		start      bool
+	}{
+		"tenant from the request":               {"", ContextWithTenantID(context.Background(), "shard-7"), false},
+		"tenant from the request, with Start":   {"", ContextWithTenantID(context.Background(), "shard-7"), true},
+		"another tenant than the configured":    {"shard-1", ContextWithTenantID(context.Background(), "shard-7"), true},
+		"no tenant, without background refresh": {"", context.Background(), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := &switchableJWKS{body: mustJSON(t, testKeySet(t))}
+			ts := httptest.NewServer(srv)
+			t.Cleanup(ts.Close)
+			f := NewFetcher(ts.URL, interval, nil, tc.configured)
+			f.minFetchInterval = 0
+			if tc.start {
+				f.Start(context.Background())
+				t.Cleanup(f.Stop)
+			}
+			if _, err := f.GetKey(tc.ctx, "test-kid"); err != nil {
+				t.Fatalf("the published key: %v", err)
+			}
+			// Within the interval the cached set answers without a request.
+			before := srv.count()
+			if _, err := f.GetKey(tc.ctx, "test-kid"); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.start && srv.count() != before {
+				t.Errorf("a fresh key set was fetched again (%d requests, was %d)", srv.count(), before)
+			}
+
+			// The key is withdrawn. One interval later it no longer verifies.
+			srv.set(otherKeySet(t), false)
+			time.Sleep(interval + 20*time.Millisecond)
+			if keys, err := f.GetKey(tc.ctx, "test-kid"); err == nil {
+				t.Fatalf("a withdrawn key is still returned after the refresh interval: %d key(s)", len(keys))
+			}
+			if _, err := f.GetKey(tc.ctx, "successor"); err != nil {
+				t.Errorf("the successor key: %v", err)
+			}
+		})
+	}
+}
+
+// While the authorization server cannot be reached, a stale key set stays in
+// use, as it does for the background refresh; it is replaced as soon as a
+// refresh succeeds.
+func TestFetcher_StaleKeySetServesWhileRefreshFails(t *testing.T) {
+	const interval = 30 * time.Millisecond
+	srv := &switchableJWKS{body: mustJSON(t, testKeySet(t))}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	f := NewFetcher(ts.URL, interval, nil, "")
+	f.minFetchInterval = 0
+	ctx := ContextWithTenantID(context.Background(), "shard-7")
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.set(nil, true)
+	time.Sleep(interval + 20*time.Millisecond)
+	before := srv.count()
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Errorf("the cached key while the server fails: %v", err)
+	}
+	if srv.count() == before {
+		t.Error("a stale key set was used without trying to refresh it")
+	}
+
+	srv.set(otherKeySet(t), false)
+	if _, err := f.GetKey(ctx, "test-kid"); err == nil {
+		t.Error("a withdrawn key is still returned after the server recovered")
+	}
+}
