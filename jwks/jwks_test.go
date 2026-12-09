@@ -1964,8 +1964,94 @@ func TestFetcher_StaleKeySetServesWhileRefreshFails(t *testing.T) {
 		t.Error("a stale key set was used without trying to refresh it")
 	}
 
+	// Right after a failed refresh the stale set answers without another
+	// try: the back-off that keeps a failing server from delaying lookups.
+	before = srv.count()
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil || srv.count() != before {
+		t.Errorf("within the retry interval: err %v, %d new request(s)", err, srv.count()-before)
+	}
+
+	// The server recovers; after the retry interval the set is refreshed.
 	srv.set(otherKeySet(t), false)
+	time.Sleep(interval + 20*time.Millisecond)
 	if _, err := f.GetKey(ctx, "test-kid"); err == nil {
 		t.Error("a withdrawn key is still returned after the server recovered")
+	}
+}
+
+// A server that accepts the request and then stalls does not hold a lookup
+// that has a cached key: the fetch is bounded, the lookup falls back to the
+// cached set, and lookups arriving meanwhile are not held longer either.
+func TestFetcher_StalledRefreshFallsBackToTheCachedKeys(t *testing.T) {
+	const interval, fetchTimeout = 30 * time.Millisecond, 150 * time.Millisecond
+	good := mustJSON(t, testKeySet(t))
+	var stall atomic.Bool
+	done := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stall.Load() {
+			// Send the headers, then never the body.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			select {
+			case <-done:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(good)
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { close(done) }) // runs before ts.Close
+
+	f := NewFetcher(ts.URL, interval, nil, "") // nil: http.DefaultClient, which has no timeout
+	f.minFetchInterval = 0
+	f.fetchTimeout = fetchTimeout
+	ctx := ContextWithTenantID(context.Background(), "shard-7") // no deadline
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+
+	stall.Store(true)
+	time.Sleep(interval + 20*time.Millisecond)
+
+	// Several lookups at once: one leads the refresh, the others wait for it.
+	const lookups = 5
+	errs := make(chan error, lookups)
+	start := time.Now()
+	for i := 0; i < lookups; i++ {
+		go func() {
+			_, err := f.GetKey(ctx, "test-kid")
+			errs <- err
+		}()
+	}
+	for i := 0; i < lookups; i++ {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Errorf("lookup %d: %v", i, err)
+			}
+		case <-time.After(10 * fetchTimeout):
+			t.Fatalf("lookup %d is still waiting after %v: the refresh is not bounded", i, time.Since(start))
+		}
+	}
+	if took := time.Since(start); took < fetchTimeout/2 {
+		t.Errorf("the lookups returned after %v: the stalled refresh was not attempted", took)
+	}
+
+	// A kid miss against the stalled server ends with an error, in time.
+	missed := make(chan error, 1)
+	go func() {
+		_, err := f.GetKey(ContextWithTenantID(context.Background(), "shard-8"), "test-kid")
+		missed <- err
+	}()
+	select {
+	case err := <-missed:
+		if err == nil {
+			t.Error("a lookup with no cached key succeeded against a stalled server")
+		}
+	case <-time.After(10 * fetchTimeout):
+		t.Fatal("a lookup with no cached key is still waiting: the fetch is not bounded")
 	}
 }

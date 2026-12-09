@@ -78,7 +78,7 @@ Left-out keys are logged at warning level through `log/slog`, once per tenant an
 
 A response that is not a JWK Set, or has no usable key, is a failed refresh: the cached keys stay in place.
 
-Key sets are cached per tenant. A cached set older than the refresh interval is refreshed before it is used, so a key the authorization server withdraws stops verifying within one interval for every tenant. While the authorization server cannot be reached, the cached set stays in use.
+Key sets are cached per tenant. A cached set older than the refresh interval is refreshed before it is used, so a key the authorization server withdraws stops verifying within one interval for every tenant. While the authorization server cannot be reached, the cached set stays in use. A fetch is bounded to 10 seconds, and after a failed refresh the cached set is used without another try for one refresh interval (at most 30 seconds).
 
 Several keys may share a `kid`; each is tried (up to four). A key that declares an `alg` verifies tokens of that algorithm only.
 

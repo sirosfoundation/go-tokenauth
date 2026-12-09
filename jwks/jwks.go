@@ -104,6 +104,17 @@ func (f *Fetcher) admissionShardIndex(tenant string) int {
 // refetched more than once per defaultMinFetchInterval.
 const defaultMinFetchInterval = time.Second
 
+// defaultFetchTimeout bounds one fetch of a key set, from the request to the
+// end of the body. The HTTP client may have no timeout of its own
+// (http.DefaultClient has none), and a caller may bring no deadline; without
+// a bound a stalled response would hold a lookup, and every lookup waiting
+// for the same tenant's fetch, indefinitely.
+const defaultFetchTimeout = 10 * time.Second
+
+// maxStaleRetryInterval caps how long a stale key set is used before another
+// refresh is tried after one that failed (see GetKey).
+const maxStaleRetryInterval = 30 * time.Second
+
 // Fetcher maintains cached copies of JWKS keys from a remote endpoint,
 // partitioned per tenant.
 //
@@ -147,8 +158,10 @@ type Fetcher struct {
 	// minFetchInterval defaults to defaultMinFetchInterval; only overridden
 	// by tests to exercise throttling deterministically and quickly.
 	minFetchInterval time.Duration
-	lastFetch        time.Time
-	cancel           context.CancelFunc
+	// fetchTimeout bounds one fetch (see defaultFetchTimeout).
+	fetchTimeout time.Duration
+	lastFetch    time.Time
+	cancel       context.CancelFunc
 
 	// configuredTenantID is a static, operator-configured tenant identifier
 	// supplied once at construction time (from validator.Config.TenantID).
@@ -249,6 +262,7 @@ func NewFetcher(url string, refreshInterval time.Duration, client *http.Client, 
 		lruElems:           make(map[string]*list.Element),
 		cacheCapacity:      maxCachedTenants,
 		minFetchInterval:   defaultMinFetchInterval,
+		fetchTimeout:       defaultFetchTimeout,
 		configuredTenantID: configuredTenantID,
 		admissionShards:    make([]admissionShard, admissionShardCount),
 		// Per-shard limit: dividing the effective total
@@ -571,7 +585,7 @@ func (f *Fetcher) GetKey(ctx context.Context, kid string) ([]jose.JSONWebKey, er
 
 	f.mu.RLock()
 	ks := f.keySets[tenant]
-	stale := f.staleLocked(tenant)
+	stale := f.refreshDueLocked(tenant)
 	f.mu.RUnlock()
 
 	// A key set no older than the refresh interval is used as it is. An
@@ -590,7 +604,10 @@ func (f *Fetcher) GetKey(ctx context.Context, kid string) ([]jose.JSONWebKey, er
 	// (and re-checks) the same cache slot, never a different tenant's. When
 	// the refresh fails the cached set stays in use, as it does for the
 	// background refresh: an unreachable authorization server does not
-	// take its relying parties down.
+	// take its relying parties down. The fetch is bounded (fetchTimeout),
+	// and after a failed one the stale set is used without another try for
+	// a while (see refreshDueLocked), so a stalled server delays a lookup
+	// that has a cached key at most once per retry interval.
 	fetchErr := f.fetch(ctx)
 
 	f.mu.RLock()
@@ -726,6 +743,9 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 		return false, fmt.Errorf("jwks: refusing to fetch for tenant %q (rate-limited or attempted too soon)", tenant)
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, f.fetchTimeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
 	if err != nil {
 		return false, fmt.Errorf("jwks: failed to create request: %w", err)
@@ -804,15 +824,26 @@ func (f *Fetcher) noteSkippedLocked(tenant, report string, skipped []skippedKey)
 	return changed
 }
 
-// staleLocked reports whether the tenant's cached key set is older than the
-// refresh interval. Caller must hold f.mu.
-func (f *Fetcher) staleLocked(tenant string) bool {
+// refreshDueLocked reports whether the tenant's cached key set must be
+// refreshed before it is used: it is older than the refresh interval, and
+// the last attempt to fetch it is not too recent. The second condition is a
+// back-off for when refreshing fails: the last attempt is then newer than
+// the set, and the stale set is used until the retry interval (the refresh
+// interval, at most maxStaleRetryInterval) has passed. Caller must hold f.mu.
+func (f *Fetcher) refreshDueLocked(tenant string) bool {
 	el, ok := f.lruElems[tenant]
 	if !ok {
 		return false
 	}
 	entry, _ := el.Value.(tenantLRUEntry)
-	return !entry.committedAt.IsZero() && time.Since(entry.committedAt) > f.refresh
+	if entry.committedAt.IsZero() || time.Since(entry.committedAt) <= f.refresh {
+		return false
+	}
+	retry := f.refresh
+	if retry > maxStaleRetryInterval {
+		retry = maxStaleRetryInterval
+	}
+	return time.Since(entry.lastAttempt) > retry
 }
 
 // skippedReasonLocked returns why the tenant's latest key set left out the
