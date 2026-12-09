@@ -829,7 +829,8 @@ func (f *Fetcher) noteSkippedLocked(tenant, report string, skipped []skippedKey)
 // the last attempt to fetch it is not too recent. The second condition is a
 // back-off for when refreshing fails: the last attempt is then newer than
 // the set, and the stale set is used until the retry interval (the refresh
-// interval, at most maxStaleRetryInterval) has passed. Caller must hold f.mu.
+// interval, at most maxStaleRetryInterval) has passed. A fetch in flight is
+// not a failed one. Caller must hold f.mu.
 func (f *Fetcher) refreshDueLocked(tenant string) bool {
 	el, ok := f.lruElems[tenant]
 	if !ok {
@@ -838,6 +839,12 @@ func (f *Fetcher) refreshDueLocked(tenant string) bool {
 	entry, _ := el.Value.(tenantLRUEntry)
 	if entry.committedAt.IsZero() || time.Since(entry.committedAt) <= f.refresh {
 		return false
+	}
+	// While a fetch for this tenant is in flight the outcome is not known
+	// yet: the lookup waits for it (fetch joins it) and does not use the
+	// stale set. The back-off below is for after a fetch has failed.
+	if _, inFlight := f.inFlightFetches[tenant]; inFlight {
+		return true
 	}
 	retry := f.refresh
 	if retry > maxStaleRetryInterval {

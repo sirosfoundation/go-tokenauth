@@ -2055,3 +2055,69 @@ func TestFetcher_StalledRefreshFallsBackToTheCachedKeys(t *testing.T) {
 		t.Fatal("a lookup with no cached key is still waiting: the fetch is not bounded")
 	}
 }
+
+// While the refresh of a stale key set is in flight, a second lookup waits
+// for it and does not use the stale set: a withdrawn key does not verify
+// while its replacement is on the way.
+func TestFetcher_LookupWaitsForAnInFlightRefreshOfAStaleSet(t *testing.T) {
+	const interval = 30 * time.Millisecond
+	good, replacement := mustJSON(t, testKeySet(t)), otherKeySet(t)
+	var withdrawn atomic.Bool
+	arrived, release := make(chan struct{}, 4), make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body := good
+		if withdrawn.Load() {
+			body = replacement
+			arrived <- struct{}{}
+			<-release // hold the replacement response open
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+	var once sync.Once
+	releaseHeld := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseHeld) // runs before ts.Close
+
+	f := NewFetcher(ts.URL, interval, nil, "")
+	f.minFetchInterval = 0
+	ctx := ContextWithTenantID(context.Background(), "shard-7")
+	if _, err := f.GetKey(ctx, "test-kid"); err != nil {
+		t.Fatal(err)
+	}
+	withdrawn.Store(true)
+	time.Sleep(interval + 20*time.Millisecond)
+
+	lookup := func() chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.GetKey(ctx, "test-kid")
+			done <- err
+		}()
+		return done
+	}
+	first := lookup()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refresh did not start")
+	}
+	// The refresh is in flight. A second lookup must not answer yet.
+	second := lookup()
+	select {
+	case err := <-second:
+		t.Fatalf("a lookup answered from the stale set during the refresh (err = %v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	releaseHeld()
+	for i, done := range []chan error{first, second} {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("lookup %d returned the withdrawn key", i+1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("lookup %d did not finish", i+1)
+		}
+	}
+}
