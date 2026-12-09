@@ -1415,6 +1415,11 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(ks)
 	}))
 	t.Cleanup(ts.Close)
+	// Whatever way the test ends, the held request is let go before
+	// ts.Close (cleanups run last-registered first), which waits for it.
+	var releaseOnce sync.Once
+	releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseHeld)
 
 	f := NewFetcher(ts.URL, 0, nil, "")
 	f.cacheCapacity = 1 // any other admission evicts victim-tenant's sole slot
@@ -1461,7 +1466,7 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 
 	// Release victim-tenant's held response — it must retry and succeed,
 	// not return a spurious error.
-	close(release)
+	releaseHeld()
 	if err := <-victimDone; err != nil {
 		t.Errorf("expected victim-tenant's fetch to succeed via retry after its slot was evicted mid-flight, got: %v", err)
 	}
