@@ -1511,6 +1511,11 @@ func TestParseKeySet_MalformedKeyFailsTheSet(t *testing.T) {
 		"EC P-256 with a short x":      `{"kty":"EC","kid":"bad","crv":"P-256","x":"AAAA","y":"AAAA"}`,
 		"Ed25519 with a short x":       `{"kty":"OKP","kid":"bad","crv":"Ed25519","x":"AAAA"}`,
 		"RSA without a modulus":        `{"kty":"RSA","kid":"bad","e":"AQAB"}`,
+		"EC without a curve":           `{"kty":"EC","kid":"bad"}`,
+		"EC with an empty curve":       `{"kty":"EC","kid":"bad","crv":"","x":"AAAA","y":"AAAA"}`,
+		"OKP without a curve":          `{"kty":"OKP","kid":"bad"}`,
+		"OKP with an empty curve":      `{"kty":"OKP","kid":"bad","crv":"","x":"AAAA"}`,
+		"a curve that is not a string": `{"kty":"EC","kid":"bad","crv":7}`,
 		"no kty":                       `{"kid":"bad"}`,
 		"not an object":                `"nope"`,
 	} {

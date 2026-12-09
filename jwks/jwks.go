@@ -776,19 +776,22 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []string, err err
 
 // unsupportedKey reports whether err, from decoding a JWK with the given kty
 // and crv, means "a kind of key go-jose does not support" and not "a
-// malformed key". go-jose returns ErrUnsupportedKeyType for an unknown kty
-// and for an OKP curve other than Ed25519, and an untyped error for an EC
-// curve other than P-256, P-384 and P-521.
+// malformed key". For the key types that take a curve the answer comes from
+// the curve the key names: a key without one is malformed. Any other kty is
+// unsupported when go-jose says so (ErrUnsupportedKeyType); a key without a
+// kty gets another error and is malformed.
 func unsupportedKey(kty, crv string, err error) bool {
-	if errors.Is(err, jose.ErrUnsupportedKeyType) {
+	switch kty {
+	case "EC":
+		switch crv {
+		case "", "P-256", "P-384", "P-521":
+			return false
+		}
 		return true
-	}
-	if kty != "EC" {
+	case "OKP":
+		return crv != "" && crv != "Ed25519"
+	case "RSA", "oct":
 		return false
 	}
-	switch crv {
-	case "P-256", "P-384", "P-521":
-		return false
-	}
-	return true
+	return errors.Is(err, jose.ErrUnsupportedKeyType)
 }
