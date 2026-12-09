@@ -7,14 +7,18 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	josejson "github.com/go-jose/go-jose/v4/json"
 )
 
 // maxCachedTenants bounds the per-tenant key cache. The cache key comes
@@ -295,6 +299,10 @@ type tenantLRUEntry struct {
 	lastAttempt time.Time
 	incarnation uint64
 	committed   uint64
+	// skipped describes the keys the last committed fetch for this tenant
+	// left out (see parseKeySet), so that an unchanged set is logged once.
+	// It lives and is evicted with the tenant's cache slot.
+	skipped string
 }
 
 // fetchAttempt identifies one admitted fetch attempt for commitFetchResultLocked.
@@ -714,14 +722,103 @@ func (f *Fetcher) doFetchAttempt(ctx context.Context, tenant string, viaFallback
 		return false, fmt.Errorf("jwks: failed to read response: %w", err)
 	}
 
-	var ks jose.JSONWebKeySet
-	if err := json.Unmarshal(body, &ks); err != nil {
+	ks, skipped, err := parseKeySet(body)
+	if err != nil {
 		return false, fmt.Errorf("jwks: failed to parse JWKS: %w", err)
 	}
 
 	f.mu.Lock()
-	result := f.commitFetchResultLocked(tenant, attempt, &ks)
+	result := f.commitFetchResultLocked(tenant, attempt, ks)
+	// Log a tenant's set of skipped keys when it changes, not on every
+	// refresh: each tenant may be served another key set.
+	report := strings.Join(skipped, "; ")
+	changed := result == commitOK && f.noteSkippedLocked(tenant, report)
 	f.mu.Unlock()
+	if changed && report != "" {
+		logSkippedKeys(f.url, tenant, report)
+	}
 
 	return result != commitDiscardedEvicted, nil
+}
+
+// parseKeySet decodes a JWK Set key by key. A key of a type or curve this
+// library does not support (for example kty AKP, OKP with crv Ed448, or EC
+// with a Brainpool curve) is left out and described in skipped; the other
+// keys remain usable. RFC 7517 section 5 asks for this, and it lets an
+// authorization server publish a key of a new algorithm next to its current
+// ones. A key of a supported type that does not decode fails the whole set.
+func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []string, err error) {
+	var raw struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, nil, err
+	}
+	ks = &jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, 0, len(raw.Keys))}
+	for i, entry := range raw.Keys {
+		var key jose.JSONWebKey
+		keyErr := json.Unmarshal(entry, &key)
+		if keyErr == nil {
+			ks.Keys = append(ks.Keys, key)
+			continue
+		}
+		var head struct {
+			Kty string `json:"kty"`
+			Crv string `json:"crv"`
+			Kid string `json:"kid"`
+		}
+		// Read kty and crv with go-jose's own decoder, which matches member
+		// names exactly and refuses duplicates: the classification must
+		// read the same members go-jose read when it failed.
+		if josejson.Unmarshal(entry, &head) != nil || !unsupportedKey(head.Kty, head.Crv, keyErr) {
+			return nil, nil, fmt.Errorf("key %d: %w", i, keyErr)
+		}
+		skipped = append(skipped, fmt.Sprintf("kid=%q kty=%q crv=%q", head.Kid, head.Kty, head.Crv))
+	}
+	return ks, skipped, nil
+}
+
+// unsupportedKey reports whether err, from decoding a JWK with the given kty
+// and crv, means "a kind of key go-jose does not support" and not "a
+// malformed key". For the key types that take a curve the answer comes from
+// the curve the key names: a key without one is malformed. Any other kty is
+// unsupported when go-jose says so (ErrUnsupportedKeyType); a key without a
+// kty gets another error and is malformed.
+func unsupportedKey(kty, crv string, err error) bool {
+	switch kty {
+	case "EC":
+		switch crv {
+		case "", "P-256", "P-384", "P-521":
+			return false
+		}
+		return true
+	case "OKP":
+		return crv != "" && crv != "Ed25519"
+	case "RSA", "oct":
+		return false
+	}
+	return errors.Is(err, jose.ErrUnsupportedKeyType)
+}
+
+// logSkippedKeys reports the keys a fetch left out. A variable so that tests
+// can observe it.
+var logSkippedKeys = func(url, tenant, report string) {
+	slog.Warn("jwks: skipped keys of an unsupported type", "url", url, "tenant", tenant, "keys", report)
+}
+
+// noteSkippedLocked records report as the tenant's current set of skipped
+// keys and reports whether it differs from the previous one. Caller must
+// hold f.mu (write lock), and the tenant's slot must exist.
+func (f *Fetcher) noteSkippedLocked(tenant, report string) bool {
+	el, ok := f.lruElems[tenant]
+	if !ok {
+		return false
+	}
+	entry, _ := el.Value.(tenantLRUEntry)
+	if entry.skipped == report {
+		return false
+	}
+	entry.skipped = report
+	el.Value = entry
+	return true
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1448,5 +1449,163 @@ func TestFetcher_Fetch_RetriesWhenOwnSlotEvictedWhileInFlight(t *testing.T) {
 	}
 	if ks := f.KeySet("victim-tenant"); ks == nil {
 		t.Error("expected victim-tenant's keys to be present in the cache after the retry committed")
+	}
+}
+
+// rolloverJWKS is the test ES256 key next to keys of kinds go-jose does not
+// support, as an authorization server publishes them while it introduces a
+// new algorithm.
+func rolloverJWKS(t *testing.T, extra ...string) []byte {
+	t.Helper()
+	current, err := json.Marshal(testKeySet(t).Keys[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := append([]string{
+		`{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}`,
+		`{"kty":"OKP","kid":"ed448","crv":"Ed448","x":"AAAA"}`,
+		string(current),
+		`{"kty":"EC","kid":"bp","crv":"BP-384","x":"AAAA","y":"AAAA"}`,
+		`{"kty":"future","kid":"unknown"}`,
+	}, extra...)
+	return []byte(`{"keys":[` + strings.Join(keys, ",") + `]}`)
+}
+
+// A key set with keys of unsupported kinds keeps its supported keys (RFC
+// 7517 section 5), and names the ones it left out.
+func TestParseKeySet_SkipsUnsupportedKeys(t *testing.T) {
+	ks, skipped, err := parseKeySet(rolloverJWKS(t))
+	if err != nil {
+		t.Fatalf("parseKeySet: %v", err)
+	}
+	if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "test-kid" {
+		t.Fatalf("keys = %+v, want the ES256 key only", ks.Keys)
+	}
+	want := []string{
+		`kid="pq" kty="AKP" crv=""`,
+		`kid="ed448" kty="OKP" crv="Ed448"`,
+		`kid="bp" kty="EC" crv="BP-384"`,
+		`kid="unknown" kty="future" crv=""`,
+	}
+	if strings.Join(skipped, "|") != strings.Join(want, "|") {
+		t.Errorf("skipped = %q, want %q", skipped, want)
+	}
+
+	// A set of supported keys only, and an empty one, skip nothing.
+	plain, err := json.Marshal(testKeySet(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{string(plain), `{"keys":[]}`, `{}`} {
+		if _, skipped, err := parseKeySet([]byte(body)); err != nil || len(skipped) != 0 {
+			t.Errorf("%s: skipped %v, err %v", body, skipped, err)
+		}
+	}
+}
+
+// A key of a supported kind that does not decode, or an entry that is not a
+// key at all, still fails the set: that is a broken document.
+func TestParseKeySet_MalformedKeyFailsTheSet(t *testing.T) {
+	for name, bad := range map[string]string{
+		"EC P-256 without coordinates": `{"kty":"EC","kid":"bad","crv":"P-256"}`,
+		"EC P-256 with a short x":      `{"kty":"EC","kid":"bad","crv":"P-256","x":"AAAA","y":"AAAA"}`,
+		"Ed25519 with a short x":       `{"kty":"OKP","kid":"bad","crv":"Ed25519","x":"AAAA"}`,
+		"RSA without a modulus":        `{"kty":"RSA","kid":"bad","e":"AQAB"}`,
+		"EC without a curve":           `{"kty":"EC","kid":"bad"}`,
+		"EC with an empty curve":       `{"kty":"EC","kid":"bad","crv":"","x":"AAAA","y":"AAAA"}`,
+		"OKP without a curve":          `{"kty":"OKP","kid":"bad"}`,
+		"OKP with an empty curve":      `{"kty":"OKP","kid":"bad","crv":"","x":"AAAA"}`,
+		"a curve that is not a string": `{"kty":"EC","kid":"bad","crv":7}`,
+		"no kty":                       `{"kid":"bad"}`,
+		// Member names match exactly, as in go-jose: a second spelling
+		// cannot turn a malformed key into an unsupported one.
+		"P-256 with a CRV of another case": `{"kty":"EC","kid":"bad","crv":"P-256","CRV":"BP-384"}`,
+		"RSA with a Kty of another case":   `{"kty":"RSA","kid":"bad","e":"AQAB","Kty":"future"}`,
+		"a duplicate crv":                  `{"kty":"EC","kid":"bad","crv":"P-256","crv":"BP-384"}`,
+		"only a KTY of another case":       `{"KTY":"future","kid":"bad"}`,
+		"not an object":                    `"nope"`,
+	} {
+		if _, _, err := parseKeySet(rolloverJWKS(t, bad)); err == nil {
+			t.Errorf("%s: the set was accepted", name)
+		}
+	}
+	if _, _, err := parseKeySet([]byte(`{"keys":"nope"}`)); err == nil {
+		t.Error("a keys member that is not an array was accepted")
+	}
+}
+
+// Through the fetcher: tokens signed with the current key keep validating
+// while the set also carries keys of a new algorithm.
+func TestFetcher_GetKey_WithUnsupportedKeysInTheSet(t *testing.T) {
+	body := rolloverJWKS(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	f := NewFetcher(ts.URL, 0, nil, "")
+	f.minFetchInterval = 0
+	key, err := f.GetKey(context.Background(), "test-kid")
+	if err != nil || key == nil {
+		t.Fatalf("GetKey(test-kid) = %v, %v", key, err)
+	}
+	// A skipped key is simply not there.
+	if _, err := f.GetKey(context.Background(), "pq"); err == nil {
+		t.Error("GetKey(pq) returned an unsupported key")
+	}
+}
+
+// Each tenant's skipped keys are logged when they change, not on every
+// refresh, also when tenants with different key sets refresh in turn.
+func TestFetcher_LogsSkippedKeysOncePerTenant(t *testing.T) {
+	plain, err := json.Marshal(testKeySet(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	bodies := map[string][]byte{"a": rolloverJWKS(t), "b": plain}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		body := bodies[r.Header.Get("X-Tenant-ID")]
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	var logged []string
+	orig := logSkippedKeys
+	logSkippedKeys = func(_, tenant, report string) { logged = append(logged, tenant+": "+report) }
+	t.Cleanup(func() { logSkippedKeys = orig })
+
+	f := NewFetcher(ts.URL, 0, nil, "")
+	f.minFetchInterval = 0
+	refresh := func(tenant string) {
+		t.Helper()
+		if err := f.fetch(ContextWithTenantID(context.Background(), tenant)); err != nil {
+			t.Fatalf("fetch for %s: %v", tenant, err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		refresh("a")
+		refresh("b")
+	}
+	if len(logged) != 1 || !strings.HasPrefix(logged[0], "a: ") || !strings.Contains(logged[0], `kid="pq"`) {
+		t.Fatalf("logged %q, want tenant a's keys once", logged)
+	}
+	// The set changes for a (the unsupported keys go away, then return):
+	// the return is logged again.
+	mu.Lock()
+	bodies["a"] = plain
+	mu.Unlock()
+	refresh("a")
+	mu.Lock()
+	bodies["a"] = rolloverJWKS(t)
+	mu.Unlock()
+	refresh("a")
+	refresh("a")
+	if len(logged) != 2 {
+		t.Errorf("logged %d times, want 2: %q", len(logged), logged)
 	}
 }
