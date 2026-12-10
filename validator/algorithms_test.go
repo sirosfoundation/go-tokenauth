@@ -3,10 +3,14 @@ package validator
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	_ "crypto/sha256"
+	_ "crypto/sha512"
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -132,6 +136,48 @@ func TestValidate_ConfiguredAlgorithms(t *testing.T) {
 			}
 			if got := strings.Join(accepted, " "); got != tc.accepted {
 				t.Errorf("accepted %q, want %q", got, tc.accepted)
+			}
+		})
+	}
+}
+
+// The published key itself signs, under the header of another algorithm: the
+// signature is genuine and has the claimed algorithm's size, so only the
+// binding of an algorithm to its curve refuses it.
+func TestValidate_PublishedKeyUnderAnotherECAlgorithm(t *testing.T) {
+	curves := map[string]elliptic.Curve{"ES256": elliptic.P256(), "ES384": elliptic.P384(), "ES512": elliptic.P521()}
+	hashes := map[string]crypto.Hash{"ES256": crypto.SHA256, "ES384": crypto.SHA384, "ES512": crypto.SHA512}
+	sizes := map[string]int{"ES256": 32, "ES384": 48, "ES512": 66}
+	for _, tc := range []struct{ keyAlg, claimed string }{
+		// A larger algorithm claimed for a smaller curve: r and s fit its
+		// width. (The other way round they do not fit at all.)
+		{"ES256", "ES512"}, {"ES256", "ES384"}, {"ES384", "ES512"},
+		{"ES256", "ES256"}, {"ES384", "ES384"}, {"ES512", "ES512"}, // the control: the key's own algorithm validates
+	} {
+		t.Run(tc.keyAlg+" key, "+tc.claimed+" header", func(t *testing.T) {
+			key := mustKey(t, curves[tc.keyAlg])
+			v := serveJWKS(t, mustJWKS(t, jwkOf(key, "k1")))
+
+			// Re-sign a well-formed token's claims with the published
+			// key, as the claimed algorithm: its hash, and r and s
+			// padded to its width.
+			parts := strings.Split(signToken(t, gojose.SignatureAlgorithm(tc.keyAlg), key, "k1"), ".")
+			header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"` + tc.claimed + `","kid":"k1","typ":"JWT"}`))
+			input := header + "." + parts[1]
+			h := hashes[tc.claimed].New()
+			h.Write([]byte(input))
+			r, s, err := ecdsa.Sign(rand.Reader, key, h.Sum(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sig := make([]byte, 2*sizes[tc.claimed])
+			r.FillBytes(sig[:sizes[tc.claimed]])
+			s.FillBytes(sig[sizes[tc.claimed]:])
+			token := input + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+			_, err = v.Validate(context.Background(), token)
+			if own := tc.keyAlg == tc.claimed; (err == nil) != own {
+				t.Errorf("err = %v, the key's own algorithm = %v", err, own)
 			}
 		})
 	}
