@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
@@ -971,7 +972,7 @@ func parseKeySet(body []byte) (ks *jose.JSONWebKeySet, skipped []skippedKey, err
 		}
 		var key jose.JSONWebKey
 		if keyErr := json.Unmarshal(entry, &key); keyErr != nil {
-			if unsupportedKey(head.Kty, head.Crv, keyErr) {
+			if unsupportedKey(head.Kty, head.Crv, head.Alg, keyErr) {
 				skip("unsupported key type")
 				continue
 			}
@@ -1032,6 +1033,9 @@ func algFitsKey(alg string, key any) bool {
 		}
 	case ed25519.PublicKey:
 		return alg == "EdDSA"
+	case *mldsa.PublicKey:
+		// The parameter set is the algorithm (RFC 9964): "ML-DSA-65".
+		return alg == k.Parameters().String()
 	case *rsa.PublicKey:
 		switch alg {
 		case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
@@ -1062,7 +1066,7 @@ func keyOpsAllowVerify(raw josejson.RawMessage) bool {
 // the curve the key names: a key without one is malformed. Any other kty is
 // unsupported when go-jose says so (ErrUnsupportedKeyType); a key without a
 // kty gets another error and is malformed.
-func unsupportedKey(kty, crv string, err error) bool {
+func unsupportedKey(kty, crv, alg string, err error) bool {
 	switch kty {
 	case "EC":
 		switch crv {
@@ -1072,6 +1076,12 @@ func unsupportedKey(kty, crv string, err error) bool {
 		return true
 	case "OKP":
 		return crv != "" && crv != "Ed25519"
+	case "AKP":
+		// An AKP key's alg is its kind (RFC 9964). The ML-DSA parameter
+		// sets are supported, so such a key that does not decode is
+		// malformed, as is a key without an alg; a key of any other alg is
+		// of an unsupported kind.
+		return alg != "" && !strings.HasPrefix(alg, "ML-DSA-")
 	case "RSA", "oct":
 		return false
 	}

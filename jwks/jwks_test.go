@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1489,7 +1491,7 @@ func rolloverJWKS(t *testing.T, extra ...string) []byte {
 		t.Fatal(err)
 	}
 	keys := append([]string{
-		`{"kty":"AKP","kid":"pq","alg":"ML-DSA-44","pub":"AAAA"}`,
+		`{"kty":"AKP","kid":"pq","alg":"SLH-DSA-SHA2-128s","pub":"AAAA"}`,
 		`{"kty":"OKP","kid":"ed448","crv":"Ed448","x":"AAAA"}`,
 		string(current),
 		`{"kty":"EC","kid":"bp","crv":"BP-384","x":"AAAA","y":"AAAA"}`,
@@ -1836,10 +1838,18 @@ func TestAlgFitsKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := map[string]any{"P-256": ec(elliptic.P256()), "P-384": ec(elliptic.P384()), "P-521": ec(elliptic.P521()), "Ed25519": edPub, "RSA": rsaKey.Public()}
+	for _, p := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA65(), mldsa.MLDSA87()} {
+		k, err := mldsa.GenerateKey(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[p.String()] = k.PublicKey()
+	}
 	fits := map[string]string{
+		"ML-DSA-44": "ML-DSA-44", "ML-DSA-65": "ML-DSA-65", "ML-DSA-87": "ML-DSA-87", "ML-DSA": "",
 		"ES256": "P-256", "ES384": "P-384", "ES512": "P-521", "EdDSA": "Ed25519",
 		"RS256": "RSA", "RS384": "RSA", "RS512": "RSA", "PS256": "RSA", "PS384": "RSA", "PS512": "RSA",
-		"ECDH-ES": "", "HS256": "", "none": "", "ML-DSA-44": "",
+		"ECDH-ES": "", "HS256": "", "none": "",
 	}
 	for alg, want := range fits {
 		for name, key := range keys {
@@ -2220,5 +2230,97 @@ func TestFetcher_CancelledCallerDoesNotStartTheBackOff(t *testing.T) {
 	}
 	if _, err := f.GetKey(tenant, "successor"); err != nil {
 		t.Errorf("the successor key: %v", err)
+	}
+}
+
+// RFC 9964 Appendix A.1: the key filter keeps the RFC's three AKP keys, and
+// each verifies the RFC's own JWS. testdata/rfc9964_a1.json is those examples
+// without their private keys.
+func TestParseKeySet_RFC9964Examples(t *testing.T) {
+	raw, err := os.ReadFile("testdata/rfc9964_a1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var examples []struct {
+		JWK json.RawMessage `json:"jwk"`
+		JWS string          `json:"jws"`
+	}
+	if err := json.Unmarshal(raw, &examples); err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]string, len(examples))
+	for i, ex := range examples {
+		entries[i] = string(ex.JWK)
+	}
+	ks, skipped, err := parseKeySet([]byte(`{"keys":[` + strings.Join(entries, ",") + `]}`))
+	if err != nil || len(skipped) != 0 || len(ks.Keys) != 3 {
+		t.Fatalf("kept %d keys, skipped %q, err %v", len(ks.Keys), skippedKinds(skipped), err)
+	}
+	algs := []jose.SignatureAlgorithm{jose.MLDSA44, jose.MLDSA65, jose.MLDSA87}
+	seen := map[string]bool{}
+	for i, ex := range examples {
+		key := ks.Keys[i]
+		seen[key.Algorithm] = true
+		pub, ok := key.Key.(*mldsa.PublicKey)
+		if !ok || pub.Parameters().String() != key.Algorithm {
+			t.Fatalf("%s: key is %T", key.Algorithm, key.Key)
+		}
+		sig, err := jose.ParseSignedCompact(ex.JWS, algs)
+		if err != nil {
+			t.Fatalf("%s: %v", key.Algorithm, err)
+		}
+		if _, err := sig.Verify(key.Key); err != nil {
+			t.Errorf("%s: the RFC's JWS does not verify with the kept key: %v", key.Algorithm, err)
+		}
+		// Not with the key of another parameter set.
+		if _, err := sig.Verify(ks.Keys[(i+1)%3].Key); err == nil {
+			t.Errorf("%s: the RFC's JWS verified with the key of another parameter set", key.Algorithm)
+		}
+	}
+	if len(seen) != 3 || !seen["ML-DSA-44"] || !seen["ML-DSA-65"] || !seen["ML-DSA-87"] {
+		t.Errorf("examples cover %v", seen)
+	}
+}
+
+// An AKP entry that is not a usable ML-DSA public key is left out, each for
+// its own reason, next to one that is kept.
+func TestParseKeySet_AKPKeys(t *testing.T) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := string(mustJSON(t, jose.JSONWebKey{Key: priv.PublicKey(), KeyID: "good"}))
+	private := string(mustJSON(t, jose.JSONWebKey{Key: priv, KeyID: "private"}))
+	pub := strings.SplitN(strings.SplitN(good, `"pub":"`, 2)[1], `"`, 2)[0]
+	body := `{"keys":[` + strings.Join([]string{
+		good, private,
+		`{"kty":"AKP","kid":"other-alg","alg":"SLH-DSA-SHA2-128s","pub":"AAAA"}`,
+		`{"kty":"AKP","kid":"no-alg","pub":"` + pub + `"}`,
+		`{"kty":"AKP","kid":"wrong-set","alg":"ML-DSA-44","pub":"` + pub + `"}`,
+		`{"kty":"AKP","kid":"no-pub","alg":"ML-DSA-65"}`,
+		`{"kty":"AKP","kid":"enc","alg":"ML-DSA-65","use":"enc","pub":"` + pub + `"}`,
+	}, ",") + `]}`
+	ks, skipped, err := parseKeySet([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ks.Keys) != 1 || ks.Keys[0].KeyID != "good" {
+		t.Errorf("kept %d keys", len(ks.Keys))
+	}
+	reasons := map[string]string{}
+	for _, s := range skipped {
+		reasons[s.kid] = s.reason
+	}
+	for kid, want := range map[string]string{
+		"private":   "not a public key",
+		"other-alg": "unsupported key type",
+		"no-alg":    "malformed",
+		"wrong-set": "malformed",
+		"no-pub":    "malformed",
+		"enc":       `use is "enc"`,
+	} {
+		if !strings.HasPrefix(reasons[kid], want) {
+			t.Errorf("%s: reason %q, want %q", kid, reasons[kid], want)
+		}
 	}
 }

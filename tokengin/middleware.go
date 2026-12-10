@@ -108,7 +108,7 @@ func extractBearerToken(c *gin.Context) string {
 // validator.Validate has two live code paths depending on the token's
 // alg header, each wrapping a different package's expiry sentinel
 // through the returned error chain, so both are checked:
-//   - asymmetric tokens (ES256/ES384/EdDSA): go-jose/go-jose's
+//   - asymmetric tokens (validator.SupportedAlgorithms): go-jose/go-jose's
 //     jwt.ErrExpired, from claim validation.
 //   - legacy tokens (HS256/HS384/HS512): golang-jwt/jwt/v5's
 //     jwt.ErrTokenExpired, a different sentinel from a different
