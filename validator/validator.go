@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,6 +55,46 @@ type Config struct {
 
 	// Leeway for time-based claim validation. Default: 5s.
 	Leeway time.Duration
+
+	// Algorithms lists the signature algorithms accepted on asymmetric
+	// access tokens, by their JWS "alg" value. Empty means every algorithm
+	// of SupportedAlgorithms. A name that is not one of those accepts
+	// nothing; a list of such names alone refuses every asymmetric token.
+	// Legacy HMAC tokens are governed by Legacy, not by this list.
+	Algorithms []string
+}
+
+// SupportedAlgorithms returns the JWS "alg" values an asymmetric access token
+// may be signed with: ECDSA on the NIST curves, Ed25519, and ML-DSA (RFC
+// 9964). The key decides: a token verifies only with a key of its
+// algorithm's own kind (the curve of an EC key, the parameter set of an
+// ML-DSA key).
+func SupportedAlgorithms() []string {
+	out := make([]string, len(supportedAlgorithms))
+	for i, a := range supportedAlgorithms {
+		out[i] = string(a)
+	}
+	return out
+}
+
+var supportedAlgorithms = []gojose.SignatureAlgorithm{
+	gojose.ES256, gojose.ES384, gojose.ES512, gojose.EdDSA,
+	gojose.MLDSA44, gojose.MLDSA65, gojose.MLDSA87,
+}
+
+// acceptedAlgorithms is the configured list restricted to the supported
+// algorithms, or all of them for an empty list.
+func acceptedAlgorithms(configured []string) []gojose.SignatureAlgorithm {
+	if len(configured) == 0 {
+		return supportedAlgorithms
+	}
+	out := []gojose.SignatureAlgorithm{}
+	for _, a := range supportedAlgorithms {
+		if slices.Contains(configured, string(a)) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // LegacyConfig configures legacy HMAC token validation during the sunset period.
@@ -72,6 +113,8 @@ type LegacyConfig struct {
 type Validator struct {
 	cfg     Config
 	fetcher *jwks.Fetcher
+	// algorithms is Config.Algorithms resolved (see acceptedAlgorithms).
+	algorithms []gojose.SignatureAlgorithm
 }
 
 // New creates a Validator. Call Start() to begin background JWKS refresh.
@@ -86,8 +129,9 @@ func New(cfg Config) *Validator {
 	}
 
 	return &Validator{
-		cfg:     cfg,
-		fetcher: fetcher,
+		cfg:        cfg,
+		fetcher:    fetcher,
+		algorithms: acceptedAlgorithms(cfg.Algorithms),
 	}
 }
 
@@ -130,14 +174,18 @@ func (v *Validator) Validate(ctx context.Context, rawToken string) (*claims.Resu
 			return nil, fmt.Errorf("tokenauth: legacy tokens are disabled")
 		}
 		return v.validateLegacy(rawToken)
-	case "ES256", "ES384", "EdDSA":
+	}
+	switch {
+	case slices.Contains(v.algorithms, gojose.SignatureAlgorithm(alg)):
 		return v.validateAsymmetric(ctx, rawToken)
+	case slices.Contains(supportedAlgorithms, gojose.SignatureAlgorithm(alg)):
+		return nil, fmt.Errorf("tokenauth: algorithm %q is not accepted here", alg)
 	default:
 		return nil, fmt.Errorf("tokenauth: unsupported algorithm %q", alg)
 	}
 }
 
-// validateAsymmetric validates a new-style ECDSA/EdDSA token.
+// validateAsymmetric validates a token signed with one of v.algorithms.
 func (v *Validator) validateAsymmetric(ctx context.Context, rawToken string) (*claims.Result, error) {
 	if v.fetcher == nil {
 		return nil, fmt.Errorf("tokenauth: JWKS not configured")
@@ -154,9 +202,7 @@ func (v *Validator) validateAsymmetric(ctx context.Context, rawToken string) (*c
 		return nil, fmt.Errorf("tokenauth: no audiences configured; refusing to validate without an audience restriction")
 	}
 
-	tok, err := jwt.ParseSigned(rawToken, []gojose.SignatureAlgorithm{
-		gojose.ES256, gojose.ES384, gojose.EdDSA,
-	})
+	tok, err := jwt.ParseSigned(rawToken, v.algorithms)
 	if err != nil {
 		return nil, fmt.Errorf("tokenauth: failed to parse token: %w", err)
 	}

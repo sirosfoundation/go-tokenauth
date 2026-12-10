@@ -66,11 +66,17 @@ make lint       # Run linter
 make coverage   # Generate coverage report
 ```
 
+## Token algorithms
+
+An access token may be signed with ES256, ES384, ES512, EdDSA (Ed25519), ML-DSA-44, ML-DSA-65 or ML-DSA-87 (RFC 9964, `AKP` keys). A token verifies only with a key of its algorithm's own kind: the curve of an EC key, the parameter set of an ML-DSA key.
+
+`validator.Config.Algorithms` narrows the list for one relying party; empty accepts all of them. ML-DSA needs Go 1.27, which this module requires.
+
 ## Key sets
 
 The validator keeps the keys of the authorization server's JWK Set that a token signature can be verified with, and leaves every other entry out without affecting the keys next to it (RFC 7517 section 5):
 
-- keys of a type or curve it does not support (`AKP`/ML-DSA, `OKP` Ed448, Brainpool curves), so an authorization server can publish a key of a new algorithm next to its current ones;
+- keys of a type or curve it does not support (`OKP` Ed448, Brainpool curves, `AKP` keys of an algorithm other than ML-DSA), so an authorization server can publish a key of a new algorithm next to its current ones;
 - keys that do not decode;
 - keys that are not for verifying signatures (`use` other than `sig`, `key_ops` without `verify`, an `alg` that is not a signature algorithm of the key, RSA keys under 2048 bits, private and symmetric keys).
 

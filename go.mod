@@ -1,10 +1,10 @@
 module github.com/sirosfoundation/go-tokenauth
 
-go 1.26.11
+go 1.27.4
 
 require (
 	github.com/gin-gonic/gin v1.12.0
-	github.com/go-jose/go-jose/v4 v4.1.6
+	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/golang-jwt/jwt/v5 v5.3.1
 )
 
